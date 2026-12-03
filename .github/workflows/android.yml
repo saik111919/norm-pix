@@ -72,7 +72,10 @@ jobs:
 
       - name: Fetch Robolectric's Android jars
         run: |
-          base=https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented
+          mirrors=(
+            https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/android-all-instrumented
+            https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented
+          )
           for v in $ROBOLECTRIC_ANDROID_ALL; do
             dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$v"
             jar="$dir/android-all-instrumented-$v.jar"
@@ -81,9 +84,22 @@ jobs:
               continue
             fi
             mkdir -p "$dir"
-            curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o "$jar.sha512" "$base/$v/android-all-instrumented-$v.jar.sha512"
-            curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o "$jar" "$base/$v/android-all-instrumented-$v.jar"
-            echo "$(head -c 128 "$jar.sha512")  $jar" | sha512sum -c -
+            fetched=false
+            for base in "${mirrors[@]}"; do
+              rm -f "$jar" "$jar.sha512"
+              if curl -fsSL --connect-timeout 15 --max-time 180 --retry 3 --retry-delay 5 --retry-max-time 60 \
+                  -o "$jar.sha512" "$base/$v/android-all-instrumented-$v.jar.sha512" \
+                && curl -fsSL --connect-timeout 15 --max-time 180 --retry 3 --retry-delay 5 --retry-max-time 60 \
+                  -o "$jar" "$base/$v/android-all-instrumented-$v.jar" \
+                && echo "$(head -c 128 "$jar.sha512")  $jar" | sha512sum -c -; then
+                fetched=true
+                break
+              fi
+            done
+            if [ "$fetched" != "true" ]; then
+              echo "::error::Failed to fetch Robolectric jar $v from all mirrors"
+              exit 1
+            fi
           done
 
       # The output is kept so the step that names failures can point at a compile error too.
