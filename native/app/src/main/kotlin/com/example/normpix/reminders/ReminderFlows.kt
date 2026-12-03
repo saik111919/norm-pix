@@ -231,7 +231,10 @@ class ReminderFlows(
         // Leaving NormPix on purpose: the lock must not close behind the person.
         container.lock.expectExternalActivity()
         val opened = runCatching { context.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
-        if (!opened) snackbars.show("No Clock app on this phone can take an alarm", SnackbarKind.Warning)
+        if (!opened) {
+            container.lock.cancelExternalActivity()
+            snackbars.show("No Clock app on this phone can take an alarm", SnackbarKind.Warning)
+        }
     }
 
     fun delete(reminder: Reminder) {

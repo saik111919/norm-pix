@@ -205,9 +205,9 @@ internal fun GuideArt(topic: GuideTopic, modifier: Modifier = Modifier, shape: S
 
 /** A line of text in a drawing: a rounded bar, faint by default. */
 @Composable
-private fun Bar(width: Dp, height: Dp = 6.dp, strong: Boolean = false, modifier: Modifier = Modifier) {
+private fun Bar(width: Dp, height: Dp = 6.dp, strong: Boolean = false) {
     val ink = MaterialTheme.colorScheme.onSurface
-    Box(modifier.width(width).height(height).background(ink.copy(alpha = if (strong) 0.55f else 0.16f), CircleShape))
+    Box(Modifier.width(width).height(height).background(ink.copy(alpha = if (strong) 0.55f else 0.16f), CircleShape))
 }
 
 /** The screen of a phone rising from the foot of the picture, the page's colors on it. */

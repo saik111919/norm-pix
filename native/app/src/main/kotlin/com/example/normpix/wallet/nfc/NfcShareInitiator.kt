@@ -54,7 +54,10 @@ internal object NfcShareInitiator {
 
     sealed interface Result {
         /** The card's plain payload, opened with this share's key. */
-        data class Card(val payload: String) : Result
+        data class Card(val payload: String) : Result {
+            // Never print card data to logs or crash reports.
+            override fun toString(): String = "Card(redacted)"
+        }
 
         /** NormPix answered, with nothing armed. */
         data object NotSharing : Result

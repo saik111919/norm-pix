@@ -90,13 +90,13 @@ class GitHubAccess(
     fun open(url: String, accept: String): NetworkResponse {
         var target = trusted(url)
         repeat(MAX_REDIRECTS + 1) {
-            val headers = mapOf(
-                "Accept" to accept,
-                "User-Agent" to userAgent,
-                "X-GitHub-Api-Version" to "2022-11-28",
+            val headers = buildMap {
+                put("Accept", accept)
+                put("User-Agent", userAgent)
+                if (target.host.equals("api.github.com", ignoreCase = true)) put("X-GitHub-Api-Version", "2022-11-28")
                 // Exact lengths: a compressed answer has none, and the download is checked against its size.
-                "Accept-Encoding" to "identity",
-            )
+                put("Accept-Encoding", "identity")
+            }
             val response = try {
                 network.get(target, headers)
             } catch (e: IOException) {

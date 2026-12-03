@@ -819,8 +819,7 @@ path, never NormPix's own providers - judged by the authority **after the last `
   Tests: `AppUpdaterTest` (the check, Download update through a `FakeOpener`, no browser, a refused link, the background run, `start()`),
   `DownloadLinkTest` and `BrowserDownloadOpenerTest` (a `RecordingActivity` that looks at the lock as each launch starts), `UpdateUiTest`,
   `HomeUpdateBannerTest`, `UpdateScheduleTest`, `UpdateManifestTest`. **Not tried on a phone** (Custom Tab, the browser's download, the installer).
-- **Changelog**: the update page holds a **Changelog pill** opening `ChangelogPage` (all published versions, newest first,
-  from the releases' own notes, cached for offline reading). The changelog loads only there.
+- **Changelog**: the update page holds a **Changelog pill** opening `ChangelogPage` (Komikku-style editorial "What's new" screen: 48 dp `NewReleases` icon, `headlineLarge` title, `Latest: vX · Current: vY` subtitle, all published versions flowing open newest-first with horizontal dividers and rich Markdown inline bold/italic/code rendering via `ReleaseNotes.parseStyled`, an `Open in browser` GitHub releases action through `DownloadLink.releasesPage` / `openTrustedGitHubTab`, and a pinned full-width `OK` bottom bar; cached for offline reading). The changelog loads only there.
 - **Preview update channel** (opt-in builds from `features`): designed, **not built** - no code exists. See the owner notes:
   needs a versionCode scheme with room for previews, a DB `onDowngrade` policy and a data-safety fallback. Do not start
   without the owner's explicit go.

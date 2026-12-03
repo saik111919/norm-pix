@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.core.content.FileProvider
+import com.example.normpix.BuildConfig
 import com.example.normpix.wallet.ActivityHost
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -31,18 +32,20 @@ object NoReceiptSharer : ReceiptSharer {
  */
 class AndroidReceiptSharer(private val context: Context, private val host: ActivityHost) : ReceiptSharer {
     override suspend fun shareImage(png: ByteArray, fileName: String): Boolean {
+        val safeName = safeFileName(fileName) ?: return false
         val uri = withContext(Dispatchers.IO) {
             val dir = File(context.cacheDir, DIRECTORY).apply { mkdirs() }
             val stale = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1)
             dir.listFiles()?.filter { it.lastModified() < stale }?.forEach { it.delete() }
-            val file = File(dir, fileName)
+            val file = File(dir, safeName)
+            check(file.canonicalFile.parentFile == dir.canonicalFile) { "receipt path escaped cache" }
             file.writeBytes(png)
             FileProvider.getUriForFile(context, "${context.packageName}.scanfiles", file)
         }
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "image/png"
             putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newRawUri(fileName, uri)
+            clipData = ClipData.newRawUri(safeName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(send, "Share receipt")
@@ -50,14 +53,19 @@ class AndroidReceiptSharer(private val context: Context, private val host: Activ
         if (activity == null) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return withContext(Dispatchers.Main) {
             runCatching { (activity ?: context).startActivity(chooser) }
-                .onFailure { android.util.Log.w("ReceiptShare", "Could not open the share sheet", it) }
+                .onFailure { if (BuildConfig.DEBUG) android.util.Log.w("ReceiptShare", "Could not open the share sheet", it) }
                 .isSuccess
         }
     }
 
-    private companion object {
+    internal companion object {
         /** Under the cache, where the file provider's paths allow it (see res/xml/scan_file_paths.xml). */
         const val DIRECTORY = "receipts"
+
+        private val SAFE_NAME = Regex("""[A-Za-z0-9._-]+""")
+
+        /** A plain file name with no path separators, NULs or parent traversal; null otherwise. */
+        fun safeFileName(raw: String): String? = raw.takeIf { it != "." && it != ".." && SAFE_NAME.matches(it) }
     }
 }
 

@@ -209,6 +209,7 @@ fun rememberPictureInput(
                     lock.expectExternalActivity()
                     camera.launch(uri)
                 } catch (_: Exception) {
+                    lock.cancelExternalActivity()
                     store.discard(file)
                     capturePath = null
                     problem("Couldn't open the camera on this phone.")
@@ -219,6 +220,7 @@ fun rememberPictureInput(
                     lock.expectExternalActivity()
                     chooser.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 } catch (_: Exception) {
+                    lock.cancelExternalActivity()
                     problem("Couldn't open your pictures on this phone.")
                 }
             },

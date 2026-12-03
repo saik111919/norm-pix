@@ -165,6 +165,8 @@ class NormPixApplication : Application() {
         followCardsForExpiry()
         followCardsForBanks()
         container.updates?.start()
+        // Delete any card-scan photo left behind if the app was killed while the camera was open.
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { runCatching { CardScanner.sweep(this@NormPixApplication) } }
         followUpdateSettings()
         followAutoBackupSettings()
         followLedgerForWidgets()

@@ -250,6 +250,7 @@ fun AddCardSheet(initial: StoredCard?, onDone: (StoredCard?) -> Unit, tapped: Pa
             container.lock.expectExternalActivity()
             camera.launch(uri)
         } catch (_: Exception) {
+            container.lock.cancelExternalActivity()
             s.discard(file)
             photoTarget = null
             scanning = false

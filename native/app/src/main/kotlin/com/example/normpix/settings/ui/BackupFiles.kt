@@ -133,8 +133,13 @@ fun rememberBackupFiles(): BackupFiles {
                 pending[0] = result
                 // The system picker isn't "leaving" NormPix: don't re-lock while it's open.
                 lock.expectExternalActivity()
-                launch()
                 return try {
+                    try {
+                        launch()
+                    } catch (e: Exception) {
+                        lock.cancelExternalActivity()
+                        throw e
+                    }
                     result.await()
                 } finally {
                     if (pending[0] === result) pending[0] = null

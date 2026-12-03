@@ -75,7 +75,7 @@ fun AboutPage() {
                     item {
                         ListRow(
                             headline = "Everything stays on this device",
-                            supporting = "No account and no analytics. NormPix connects only to GitHub, to check for updates and download them.",
+                            supporting = "No account and no analytics. NormPix connects only to GitHub, to check for updates and read release notes.",
                             leading = { SettingsLeadingIcon(Icons.Outlined.PhoneAndroid, SettingsRowEmoji.PHONE) },
                             supportingMaxLines = 4,
                         )

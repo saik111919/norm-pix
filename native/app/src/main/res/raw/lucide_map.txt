@@ -182,6 +182,7 @@ MoreVert=ellipsis-vertical
 MoveToInbox=inbox
 Movie=clapperboard
 MusicNote=eighth-note
+NewReleases=badge-exclamation-point
 Nfc=nfc
 NotificationAdd=bell-plus
 Notifications=bell

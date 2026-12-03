@@ -51,7 +51,7 @@ fun NotificationsSettingsPage() {
             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         container.lock.expectExternalActivity()
-        runCatching { context.startActivity(intent) }
+        if (runCatching { context.startActivity(intent) }.isFailure) container.lock.cancelExternalActivity()
     }
 
     AppSubPage(title = "Notifications", onBack = navigator::back) {
@@ -60,7 +60,7 @@ fun NotificationsSettingsPage() {
                 ListSection(
                     footer = if (prefs.notificationsEnabled) {
                         "Reminders alert you when they come due, a saved card that is about to expire gets a daily reminder, and " +
-                            "you hear when an update is out or ready."
+                            "you hear when an update is out."
                     } else {
                         "Nothing alerts while this is off. Reminders still come due in Plans, card expiry still shows in Wallet, " +
                             "and updates show on Home when you open NormPix."

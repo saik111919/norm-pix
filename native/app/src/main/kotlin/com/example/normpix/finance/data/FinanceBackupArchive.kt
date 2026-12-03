@@ -32,7 +32,11 @@ object FinanceBackupArchive {
     /** Far above any kept picture (they are scaled down to a few hundred KB, see [TransactionPictures.MAX_SIDE]). */
     const val MAX_PICTURE_BYTES = 20L * 1024 * 1024
 
-    /** The message of the [IOException] reading throws for a backup's JSON bigger than any backup's could be. */
+    /** Caps on all pictures in one backup, so a crafted archive cannot fill internal storage. */
+    const val MAX_PICTURES = 2_000
+    const val MAX_TOTAL_PICTURE_BYTES = 512L * 1024 * 1024
+
+    /** The message of the [IOException] reading throws for a backup's JSON or pictures bigger than any backup's could be. */
     const val TOO_LARGE = "backup entry too large"
 
     /** Whether a file starting with [head] (its first four bytes) is a zip, and so a full backup rather than a JSON one. */
@@ -83,6 +87,7 @@ object FinanceBackupArchive {
         into.mkdirs()
         var json: String? = null
         val pictures = LinkedHashMap<String, File>()
+        var totalPictureBytes = 0L
         ZipInputStream(input).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -93,8 +98,22 @@ object FinanceBackupArchive {
                         val name = entry.name.removePrefix(PICTURES_PREFIX)
                         // Only a picture name of the app's own: never a path, so it can only land in [into].
                         if (!isPictureName(name) || name in pictures) continue
+                        if (pictures.size >= MAX_PICTURES) throw IOException(TOO_LARGE)
+                        val remaining = MAX_TOTAL_PICTURE_BYTES - totalPictureBytes
+                        if (remaining <= 0L) throw IOException(TOO_LARGE)
                         val target = File(into, name)
-                        if (copyPicture(zip, target)) pictures[name] = target else target.delete()
+                        val written = try {
+                            copyPicture(zip, target, remaining)
+                        } catch (e: IOException) {
+                            target.delete()
+                            throw e
+                        }
+                        if (written != null) {
+                            totalPictureBytes += written
+                            pictures[name] = target
+                        } else {
+                            target.delete()
+                        }
                     }
                     else -> other(entry.name, zip)
                 }
@@ -118,24 +137,34 @@ object FinanceBackupArchive {
         return out.toByteArray()
     }
 
-    /** Copies one picture entry to [target]; false (and nothing kept) when it isn't a JPEG or is too big to be a picture. */
-    private fun copyPicture(input: InputStream, target: File): Boolean {
+    /**
+     * Copies one picture entry to [target]; returns bytes written, or null when it isn't a JPEG or exceeds [MAX_PICTURE_BYTES].
+     * Throws [IOException] with [TOO_LARGE] if writing would exceed the archive-wide remaining budget [remainingTotal].
+     */
+    private fun copyPicture(input: InputStream, target: File, remainingTotal: Long): Long? {
         val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        var first = true
+        var filled = 0
+        // A stream (especially ZipInputStream) may deliver fewer than 3 bytes on the first read.
+        while (filled < 3) {
+            val read = input.read(buffer, filled, buffer.size - filled)
+            if (read < 0) break
+            filled += read
+        }
+        if (filled < 3 || buffer[0] != 0xFF.toByte() || buffer[1] != 0xD8.toByte() || buffer[2] != 0xFF.toByte()) return null
+        var total = filled.toLong()
+        if (total > remainingTotal) throw IOException(TOO_LARGE)
+        if (total > MAX_PICTURE_BYTES) return null
         target.outputStream().use { out ->
+            out.write(buffer, 0, filled)
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
-                if (first) {
-                    if (read < 3 || buffer[0] != 0xFF.toByte() || buffer[1] != 0xD8.toByte() || buffer[2] != 0xFF.toByte()) return false
-                    first = false
-                }
                 total += read
-                if (total > MAX_PICTURE_BYTES) return false
+                if (total > remainingTotal) throw IOException(TOO_LARGE)
+                if (total > MAX_PICTURE_BYTES) return null
                 out.write(buffer, 0, read)
             }
         }
-        return !first
+        return total
     }
 }

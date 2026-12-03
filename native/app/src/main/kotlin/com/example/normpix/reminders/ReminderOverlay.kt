@@ -19,6 +19,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,6 +35,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.example.normpix.BuildConfig
 import com.example.normpix.NormPixApplication
 import com.example.normpix.ui.theme.Appearance
 import com.example.normpix.ui.theme.NormPixTheme
@@ -100,7 +102,7 @@ object ReminderOverlay {
             ViewCompat.setAccessibilityPaneTitle(this, "Reminder")
             setContent {
                 NormPixTheme(appearance) {
-                    var drag by remember { mutableStateOf(0f) }
+                    var drag by remember { mutableFloatStateOf(0f) }
                     // Starts out of sight and slides in, rather than being there on the first frame.
                     var arrived by remember { mutableStateOf(false) }
                     LaunchedEffect(Unit) { arrived = true }
@@ -139,6 +141,7 @@ object ReminderOverlay {
         val density = app.resources.displayMetrics.density
         val margin = (MARGIN_DP * density).roundToInt()
         val width = minOf(metrics.width - 2 * margin, (MAX_WIDTH_DP * density).roundToInt())
+        val secureFlag = if (BuildConfig.SECURE_WINDOW) WindowManager.LayoutParams.FLAG_SECURE else 0
         val params = WindowManager.LayoutParams(
             width,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -146,7 +149,8 @@ object ReminderOverlay {
             // Never focusable (the app underneath keeps its keyboard and Back) and outside touches go through to it.
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                secureFlag,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -185,6 +189,8 @@ object ReminderOverlay {
     private const val MAX_WIDTH_DP = 460f
     private const val SWIPE_AWAY_PX = 60f
     private const val EXIT_MS = 240L
+    // Standard status-bar height on Android 8-10 (API 30+ reads the real insets from currentWindowMetrics).
+    private const val STATUS_BAR_FALLBACK_DP = 24f
 
     private class Metrics(val width: Int, val topInset: Int)
 
@@ -194,9 +200,8 @@ object ReminderOverlay {
             val bars = m.windowInsets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             return Metrics(m.bounds.width(), bars.top)
         }
-        val res = context.resources
-        val id = res.getIdentifier("status_bar_height", "dimen", "android")
-        return Metrics(res.displayMetrics.widthPixels, if (id > 0) res.getDimensionPixelSize(id) else 0)
+        val dm = context.resources.displayMetrics
+        return Metrics(dm.widthPixels, (STATUS_BAR_FALLBACK_DP * dm.density).roundToInt())
     }
 
     /** A lifecycle for a window that has no Activity: always resumed until the window goes. */

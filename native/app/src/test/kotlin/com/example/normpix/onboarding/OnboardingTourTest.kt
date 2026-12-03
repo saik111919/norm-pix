@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import com.example.normpix.settings.AccentColor
@@ -103,6 +105,23 @@ class OnboardingTourTest {
 
         compose.onNodeWithContentDescription("Start using NormPix").performClick()
         assertTrue(finished)
+    }
+
+    @Test
+    fun `step 3 content never overlaps the skip button, bottom dots, or next button`() {
+        show()
+        next()
+        next()
+        compose.onNodeWithText("Show reminders over other apps").performScrollTo()
+        compose.waitForIdle()
+        val skip = compose.onNodeWithText("Skip").getBoundsInRoot()
+        val title = compose.onNodeWithText("Reminders that arrive").getBoundsInRoot()
+        val overlayButton = compose.onNodeWithText("Show reminders over other apps").getBoundsInRoot()
+        val nextButton = compose.onNodeWithContentDescription("Next").getBoundsInRoot()
+        val dots = compose.onNodeWithContentDescription("Step 3 of 4").getBoundsInRoot()
+        assertTrue(title.top >= skip.bottom, "scrolled header $title must clip below Skip $skip")
+        assertTrue(overlayButton.bottom <= nextButton.top, "button $overlayButton must stay above Next $nextButton")
+        assertTrue(overlayButton.bottom <= dots.top, "button $overlayButton must stay above dots $dots")
     }
 
     @Test

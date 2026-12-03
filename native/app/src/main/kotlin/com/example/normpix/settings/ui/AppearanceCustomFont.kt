@@ -101,7 +101,12 @@ internal fun rememberCustomFontActions(): CustomFontActions {
             choose = {
                 // The system picker isn't "leaving" NormPix: don't re-lock while it's open.
                 container.lock.expectExternalActivity()
-                launcher.launch(arrayOf("*/*"))
+                try {
+                    launcher.launch(arrayOf("*/*"))
+                } catch (_: Exception) {
+                    container.lock.cancelExternalActivity()
+                    snackbars.show("Couldn't open the file picker on this phone.", SnackbarKind.Error)
+                }
             },
             remove = {
                 container.preferences.clearCustomFont()

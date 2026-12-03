@@ -71,7 +71,17 @@ internal fun rememberApkCleanup(): () -> Unit {
             try {
                 picker.launch(arrayOf(APK_MIME_TYPE))
             } catch (_: ActivityNotFoundException) {
+                container.lock.cancelExternalActivity()
                 // A phone without the system's file picker (some stripped-down builds): say so rather than fail.
+                scope.launch {
+                    overlays.alert(
+                        title = "No file picker",
+                        message = "This phone has no app for choosing files. Delete the APK in a file manager instead.",
+                        icon = Icons.Outlined.ErrorOutline,
+                    )
+                }
+            } catch (_: SecurityException) {
+                container.lock.cancelExternalActivity()
                 scope.launch {
                     overlays.alert(
                         title = "No file picker",

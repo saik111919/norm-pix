@@ -136,6 +136,11 @@ class UpdateCheckerTest {
         val first = network.headersSent.first()
         assertEquals("application/vnd.github+json", first["Accept"])
         assertEquals("NormPix/test", first["User-Agent"])
+        assertEquals("2022-11-28", first["X-GitHub-Api-Version"])
+        // API version header is sent only to api.github.com, not to download redirects / asset hosts.
+        network.asked.zip(network.headersSent).drop(1).forEach { (url, headers) ->
+            assertTrue("X-GitHub-Api-Version" !in headers, "not sent to $url")
+        }
         assertTrue(network.headersSent.none { headers -> headers.keys.any { it.equals("Authorization", ignoreCase = true) } })
     }
 }

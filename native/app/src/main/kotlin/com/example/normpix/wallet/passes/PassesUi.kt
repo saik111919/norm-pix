@@ -57,12 +57,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -72,6 +74,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDataType
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
@@ -97,6 +100,7 @@ import com.example.normpix.finance.ui.paletteColor
 import com.example.normpix.finance.ui.rememberFinanceState
 import com.example.normpix.finance.ui.shortDate
 import com.example.normpix.finance.ui.typedFieldColors
+import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.ui.components.ConnectedButtonGroup
 import com.example.normpix.ui.components.DiscardChangesGuard
 import com.example.normpix.ui.components.EditorSheet
@@ -364,6 +368,7 @@ fun PassFormSheet(
     onDone: (StoredPass?) -> Unit,
 ) {
     val finance = rememberFinanceState()
+    val lock = LocalAppContainer.current.lock
     val haptics = rememberAppHaptics()
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
@@ -373,7 +378,7 @@ fun PassFormSheet(
     var kind by remember { mutableStateOf(existing?.kind ?: PassKind.Loyalty) }
     var number by remember { mutableStateOf(existing?.number.orEmpty()) }
     var format by remember { mutableStateOf(existing?.format) }
-    var colorIndex by remember { mutableStateOf(existing?.colorIndex ?: 0) }
+    var colorIndex by remember { mutableIntStateOf(existing?.colorIndex ?: 0) }
     var pin by remember { mutableStateOf(existing?.pin.orEmpty()) }
     var balance by remember { mutableStateOf(existing?.balance?.let { minorToInputText(it, decimals) }.orEmpty()) }
     var expiry by remember { mutableStateOf(existing?.expiry) }
@@ -480,11 +485,11 @@ fun PassFormSheet(
         OutlinedTextField(
             value = number,
             onValueChange = { if (it.length <= StoredPass.MAX_NUMBER) number = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
             label = { Text("Number") },
             placeholder = { Text("As printed on the card") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
             colors = typedFieldColors(),
             shape = TonalFieldShape,
         )
@@ -495,9 +500,19 @@ fun PassFormSheet(
                     TextButton(
                         enabled = !scanning,
                         onClick = {
+                            scanNote = null
                             val target = photoTarget()
                             pendingPhoto = target
-                            camera.launch(target.second)
+                            // Leaving for the camera isn't leaving NormPix: keep the open form unlocked.
+                            lock.expectExternalActivity()
+                            try {
+                                camera.launch(target.second)
+                            } catch (_: Exception) {
+                                lock.cancelExternalActivity()
+                                target.first.delete()
+                                pendingPhoto = null
+                                scanNote = "Couldn't open the camera on this phone."
+                            }
                         },
                     ) {
                         Icon(Icons.Outlined.PhotoCamera, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
@@ -507,7 +522,16 @@ fun PassFormSheet(
                 }
                 TextButton(
                     enabled = !scanning,
-                    onClick = { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    onClick = {
+                        scanNote = null
+                        lock.expectExternalActivity()
+                        try {
+                            gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        } catch (_: Exception) {
+                            lock.cancelExternalActivity()
+                            scanNote = "Couldn't open your pictures on this phone."
+                        }
+                    },
                 ) {
                     Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
                     Spacer(Modifier.width(AppSpacing.xs))
@@ -566,11 +590,11 @@ fun PassFormSheet(
                 OutlinedTextField(
                     value = pin,
                     onValueChange = { if (it.length <= 16) pin = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
                     label = { Text("PIN (optional)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, autoCorrectEnabled = false),
                     colors = typedFieldColors(),
                     shape = TonalFieldShape,
                 )

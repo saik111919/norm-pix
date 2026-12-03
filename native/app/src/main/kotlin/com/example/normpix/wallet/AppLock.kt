@@ -117,7 +117,7 @@ class AppLockService(private val now: () -> Long = System::currentTimeMillis) {
     private fun awayTooLong(timeout: AppLockTimeout, awayMs: Long): Boolean {
         if (timeout == AppLockTimeout.Immediate) return true
         val limit = timeout.millis ?: return false // session: stays unlocked until the process dies
-        return awayMs > limit
+        return awayMs < 0 || awayMs > limit
     }
 
     /** Called when the user leaves the Wallet tab for another tab. */
@@ -152,8 +152,14 @@ class AppLockService(private val now: () -> Long = System::currentTimeMillis) {
     /** Called when the app is paused / backgrounded. */
     fun onAppPaused(prefs: AppPrefsState) {
         if (isAuthenticating) return
-        backgroundedAt = now()
-        if (externalSince != null) return
+        val timestamp = now()
+        backgroundedAt = timestamp
+        val expectedAt = externalSince
+        if (expectedAt != null) {
+            // Only honour an external trip that was just started; a stale mark (from a dialog that never paused us) must not disable the lock later.
+            if (timestamp - expectedAt in 0..EXTERNAL_START_WINDOW_MS) return
+            externalSince = null
+        }
         // Lock right away (not on return), so nothing sensitive is on screen when NormPix comes back.
         if (prefs.appLockTimeout == AppLockTimeout.Immediate) lockAll()
     }
@@ -205,5 +211,8 @@ class AppLockService(private val now: () -> Long = System::currentTimeMillis) {
     companion object {
         /** How long a trip to the camera or file picker may take before NormPix re-locks anyway. */
         const val EXTERNAL_GRACE_MS = 120_000L
+
+        /** How soon after [expectExternalActivity] the pause has to arrive to count as that trip. */
+        const val EXTERNAL_START_WINDOW_MS = 15_000L
     }
 }

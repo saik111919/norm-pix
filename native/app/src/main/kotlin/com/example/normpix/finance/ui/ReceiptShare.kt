@@ -22,6 +22,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.example.normpix.BuildConfig
 import com.example.normpix.ui.components.AppLoadingIndicator
 import com.example.normpix.ui.components.LeadingIcon
 import com.example.normpix.ui.components.ListRow
@@ -88,7 +89,7 @@ fun ShareReceiptSheet(onImage: suspend () -> Boolean, onShared: () -> Unit) {
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                android.util.Log.w("ReceiptShare", "Could not prepare the receipt image", e)
+                                if (BuildConfig.DEBUG) android.util.Log.w("ReceiptShare", "Could not prepare the receipt image", e)
                                 false
                             } finally {
                                 sharing = false

@@ -44,9 +44,24 @@ class DatabaseKey(
                 check(temp.renameTo(file)) { "could not put the key file in place" }
             }
         } catch (e: Exception) {
+            key.fill(0)
             throw DatabaseKeyException("The database key couldn't be kept.", e)
         }
-        if (!open().contentEquals(key)) throw DatabaseKeyException("The database key didn't read back as it was written.")
+        val verified = try {
+            open()
+        } catch (e: Exception) {
+            key.fill(0)
+            throw e
+        }
+        val matches = try {
+            verified.contentEquals(key)
+        } finally {
+            verified.fill(0)
+        }
+        if (!matches) {
+            key.fill(0)
+            throw DatabaseKeyException("The database key didn't read back as it was written.")
+        }
         return key
     }
 

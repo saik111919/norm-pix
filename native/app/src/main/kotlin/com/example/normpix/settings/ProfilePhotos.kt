@@ -194,7 +194,13 @@ class ProfilePhotos(private val context: Context, private val clock: () -> Long 
         runCatching {
             context.contentResolver.openInputStream(source)?.use { input ->
                 val head = ByteArray(6)
-                looksLikeGif(head, input.read(head))
+                var got = 0
+                while (got < head.size) {
+                    val n = input.read(head, got, head.size - got)
+                    if (n < 0) break
+                    got += n
+                }
+                looksLikeGif(head, got)
             } ?: false
         }.getOrDefault(false)
     }
@@ -213,13 +219,18 @@ class ProfilePhotos(private val context: Context, private val clock: () -> Long 
             val stream = context.contentResolver.openInputStream(source) ?: return@withContext GifSave(null, GifProblem.Unreadable)
             val buffer = ByteArray(64 * 1024)
             var total = 0L
-            var head = ByteArray(0)
+            val head = ByteArray(6)
+            var headFilled = 0
             val tooLarge = stream.use { input ->
                 target.outputStream().use { out ->
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
-                        if (total == 0L) head = buffer.copyOf(minOf(read, 6))
+                        if (headFilled < head.size) {
+                            val take = minOf(read, head.size - headFilled)
+                            buffer.copyInto(head, destinationOffset = headFilled, startIndex = 0, endIndex = take)
+                            headFilled += take
+                        }
                         total += read
                         if (total > MAX_GIF_BYTES) return@use true
                         out.write(buffer, 0, read)
@@ -232,7 +243,7 @@ class ProfilePhotos(private val context: Context, private val clock: () -> Long 
                     target.delete()
                     GifSave(null, GifProblem.TooLarge)
                 }
-                !looksLikeGif(head, head.size) -> {
+                !looksLikeGif(head, headFilled) -> {
                     target.delete()
                     GifSave(null, GifProblem.Unreadable)
                 }
