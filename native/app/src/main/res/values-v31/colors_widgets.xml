@@ -11,7 +11,6 @@
     <color name="widget_on_primary_container">@android:color/system_accent1_900</color>
     <color name="widget_secondary_container">@android:color/system_accent2_100</color>
     <color name="widget_on_secondary_container">@android:color/system_accent2_900</color>
-    <color name="widget_outline">@android:color/system_neutral2_200</color>
     <color name="widget_ripple">#1F191D18</color>
     <color name="widget_income">#2E6B36</color>
 </resources>

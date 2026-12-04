@@ -156,7 +156,7 @@ object AppBackupArchive {
                 name.startsWith(FONTS_PREFIX) -> take(
                     data, name.removePrefix(FONTS_PREFIX), File(into, "fonts"), fonts, MAX_FONT_BYTES,
                     named = { isFontName(it) },
-                    looksRight = { head, n -> n >= HEADER_BYTES && CustomFont.hasFontHeader(head.copyOfRange(0, HEADER_BYTES)) },
+                    looksRight = { head, n -> n >= FONT_HEADER_BYTES && CustomFont.hasFontHeader(head.copyOfRange(0, FONT_HEADER_BYTES)) },
                 )
                 else -> Unit
             }
@@ -219,7 +219,9 @@ object AppBackupArchive {
         return true
     }
 
-    private const val HEADER_BYTES = 4
+    /** Enough header bytes for every file type we sniff (GIF87a/GIF89a is 6; fonts are 4; JPEG is 3). */
+    private const val HEADER_BYTES = 6
+    private const val FONT_HEADER_BYTES = 4
 
     private fun looksLikeJpeg(head: ByteArray, n: Int): Boolean =
         n >= 3 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() && head[2] == 0xFF.toByte()

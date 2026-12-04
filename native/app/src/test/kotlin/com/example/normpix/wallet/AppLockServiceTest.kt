@@ -169,4 +169,25 @@ class AppLockServiceTest {
         lock.onAppPaused(p)
         assertTrue(lock.isAppLocked(p))
     }
+
+    @Test
+    fun aStaleExternalActivityMarkDoesNotDisableImmediateLockLater() {
+        val p = prefs(scope = AppLockScope.EntireApp)
+        unlock()
+        lock.expectExternalActivity()
+        // Nothing paused the activity (e.g., an inline dialog); later the user leaves the app for real.
+        clock += AppLockService.EXTERNAL_START_WINDOW_MS + 1
+        lock.onAppPaused(p)
+        assertTrue(lock.isAppLocked(p), "a stale external-activity mark must not bypass immediate lock")
+    }
+
+    @Test
+    fun clockRollbackStillLocksTimedSessions() {
+        val p = prefs(scope = AppLockScope.EntireApp, timeout = AppLockTimeout.Minute1)
+        unlock()
+        lock.onAppPaused(p)
+        clock -= 30_000
+        lock.onAppResumed(p)
+        assertTrue(lock.isAppLocked(p), "moving the clock backwards must not bypass a timed lock")
+    }
 }

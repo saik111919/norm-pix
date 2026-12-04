@@ -110,4 +110,13 @@ class CardScanner(private val context: Context) {
     fun discard(photo: File) {
         photo.delete()
     }
+
+    companion object {
+        private const val SCAN_DIR = "scan"
+
+        /** Removes any card-scan photos left in cache by an interrupted scan or process kill. */
+        fun sweep(context: Context) {
+            File(context.cacheDir, SCAN_DIR).listFiles()?.forEach { it.delete() }
+        }
+    }
 }

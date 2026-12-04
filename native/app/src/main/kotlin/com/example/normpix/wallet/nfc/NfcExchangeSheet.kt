@@ -381,8 +381,10 @@ internal fun InletSession(exchange: NfcExchangeController, start: () -> Unit) {
 internal fun openNfcSettings(context: Context, lock: AppLockService) {
     lock.expectExternalActivity()
     // Some phones have no dedicated NFC screen; their switch lives with the other connections.
-    runCatching { context.startActivity(Intent(Settings.ACTION_NFC_SETTINGS)) }
+    val opened = runCatching { context.startActivity(Intent(Settings.ACTION_NFC_SETTINGS)) }
         .recoverCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
+        .isSuccess
+    if (!opened) lock.cancelExternalActivity()
 }
 
 @Composable

@@ -1,85 +1,121 @@
 package com.example.normpix.updates.ui
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.rounded.ExpandMore
-import com.example.normpix.ui.components.Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.layout.FirstBaseline
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.example.normpix.ui.components.AppLoadingIndicator
-import com.example.normpix.settings.ui.SettingsLeadingBadge
-import com.example.normpix.settings.ui.SettingsRowEmoji
+import com.example.normpix.ui.components.Icon
 import com.example.normpix.ui.components.LeadingIcon
-import com.example.normpix.ui.components.ListRow
-import com.example.normpix.ui.components.ListSection
-import com.example.normpix.ui.components.RevealVisibility
+import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.updates.ChangelogEntry
 import com.example.normpix.updates.ChangelogState
 import com.example.normpix.updates.InstalledApp
-import com.example.normpix.updates.NoteBlock
+import com.example.normpix.updates.NoteSpan
 import com.example.normpix.updates.ReleaseNotes
+import com.example.normpix.updates.StyledNoteBlock
 
 /**
- * A release's notes as a list of what changed: each change on a bullet of its own, with the headings a release gives to groups
- * of them. A box of raw text ran the changes together and showed Markdown's marks as symbols.
+ * A release's notes rendered as clean Markdown: headings at clear weights, bullet and ordered items
+ * aligned on [FirstBaseline], and inline bold, italic, and monospace code spans styled from the active
+ * Material 3 theme (following Komikku's `MarkdownRender`).
  */
 @Composable
 internal fun ReleaseNotesList(notes: String, modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
-    val blocks = remember(notes) { ReleaseNotes.parse(notes) }
+    val blocks = remember(notes) { ReleaseNotes.parseStyled(notes) }
+    val codeBackground = scheme.onSurface.copy(alpha = 0.1f)
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppSpacing.sm)) {
         for (block in blocks) {
             when (block) {
-                is NoteBlock.Heading -> Text(
-                    block.text,
-                    style = MaterialTheme.typography.titleSmall,
+                is StyledNoteBlock.Heading -> Text(
+                    text = renderSpans(block.spans, scheme.onSurface, codeBackground),
+                    style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = scheme.onSurface,
                     modifier = Modifier.padding(top = AppSpacing.xs).semantics { heading() },
                 )
-                is NoteBlock.Change -> Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.md)) {
-                    // Sits on the first line's middle, whatever the text's size.
-                    Box(Modifier.padding(top = 7.dp).size(6.dp).background(scheme.primary, CircleShape))
-                    Text(block.text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                is StyledNoteBlock.Change -> Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = AppSpacing.sm),
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                ) {
+                    Text(
+                        text = block.marker,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = scheme.primary,
+                        modifier = Modifier.alignBy(FirstBaseline),
+                    )
+                    Text(
+                        text = renderSpans(block.spans, scheme.onSurface, codeBackground),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurface,
+                        modifier = Modifier.weight(1f).alignBy(FirstBaseline),
+                    )
                 }
-                is NoteBlock.Paragraph ->
-                    Text(block.text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                is StyledNoteBlock.Paragraph -> Text(
+                    text = renderSpans(block.spans, scheme.onSurface, codeBackground),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                )
+                StyledNoteBlock.Rule -> HorizontalDivider(
+                    color = scheme.outlineVariant,
+                    modifier = Modifier.padding(vertical = AppSpacing.xs),
+                )
             }
         }
     }
 }
 
+private fun renderSpans(
+    spans: List<NoteSpan>,
+    strongColor: androidx.compose.ui.graphics.Color,
+    codeBackground: androidx.compose.ui.graphics.Color,
+): AnnotatedString = buildAnnotatedString {
+    for (span in spans) {
+        when (span) {
+            is NoteSpan.Plain -> append(span.text)
+            is NoteSpan.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = strongColor)) { append(span.text) }
+            is NoteSpan.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(span.text) }
+            is NoteSpan.Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBackground)) { append(span.text) }
+        }
+    }
+}
+
 /**
- * The changelog, on the changelog page: every published version, newest first, each a row that opens to the changes it made. The
- * version installed (or, if it isn't in the list, the newest one before it) is open to begin with, so what the user has is
- * the first thing they read; a newer one is marked, and its notes are the update's own, shown above.
+ * The changelog body, in Komikku's editorial Markdown style: every published version flows open,
+ * newest first, separated by crisp horizontal dividers, with an "Open in browser" link at the end.
  *
  * Saved notes are shown at once and the list refreshes under them; with no connection they stay, and say so.
  */
@@ -89,56 +125,140 @@ fun ChangelogSection(
     installed: InstalledApp,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
-    title: String? = null,
+    onOpenInBrowser: (() -> Unit)? = null,
 ) {
+    val scheme = MaterialTheme.colorScheme
     val entries = state.entries
-    val opening = entries.firstOrNull { it.versionCode <= installed.versionCode }?.versionCode
-    ListSection(
-        modifier = modifier,
-        title = title,
-        footer = if (entries.isNotEmpty() && state.problem != null) {
-            "Couldn't refresh the changelog just now, so these are the changes NormPix saved earlier."
-        } else {
-            null
-        },
-    ) {
+    Column(modifier.fillMaxWidth()) {
         when {
-            entries.isNotEmpty() -> for (entry in entries) {
-                item { ChangelogRow(entry, installed, initiallyOpen = entry.versionCode == opening) }
+            entries.isNotEmpty() -> {
+                if (state.problem != null) {
+                    OfflineNotice(onRetry = onRetry, modifier = Modifier.padding(bottom = AppSpacing.lg))
+                }
+                entries.forEachIndexed { index, entry ->
+                    if (index > 0) {
+                        HorizontalDivider(
+                            color = scheme.outlineVariant,
+                            modifier = Modifier.padding(vertical = AppSpacing.lg),
+                        )
+                    }
+                    ChangelogReleaseBlock(entry, installed)
+                }
+                if (onOpenInBrowser != null) {
+                    HorizontalDivider(
+                        color = scheme.outlineVariant,
+                        modifier = Modifier.padding(top = AppSpacing.lg, bottom = AppSpacing.xs),
+                    )
+                    TextButton(
+                        onClick = onOpenInBrowser,
+                        contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                    ) {
+                        Text("Open in browser")
+                        Spacer(Modifier.width(AppSpacing.xs))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
-            state.problem != null -> item {
-                ListRow(
-                    headline = "Couldn't load the changelog",
-                    supporting = state.problem.describe() + " Tap to try again.",
-                    leading = {
+            state.problem != null -> {
+                Surface(
+                    onClick = onRetry,
+                    shape = AppRadius.rLg,
+                    color = scheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(AppSpacing.lg),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.md),
+                        verticalAlignment = Alignment.Top,
+                    ) {
                         LeadingIcon(
                             Icons.Outlined.ErrorOutline,
-                            background = MaterialTheme.colorScheme.errorContainer,
-                            foreground = MaterialTheme.colorScheme.onErrorContainer,
+                            background = scheme.errorContainer,
+                            foreground = scheme.onErrorContainer,
                         )
-                    },
-                    supportingMaxLines = 4,
-                    onClick = onRetry,
-                )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                            Text(
+                                "Couldn't load the changelog",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = scheme.onSurface,
+                            )
+                            Text(
+                                state.problem.describe() + " Tap to try again.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
-            state.loading -> item {
-                ListRow(headline = "Loading the changelog…", leading = { AppLoadingIndicator(Modifier.size(24.dp)) })
+            state.loading -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.md),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.md),
+                ) {
+                    AppLoadingIndicator(Modifier.size(24.dp))
+                    Text(
+                        "Loading the changelog…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
             }
-            else -> item {
-                ListRow(
-                    headline = "No changes to show yet",
-                    supporting = "Once a release is published, what it changed is listed here.",
-                    leading = { SettingsLeadingBadge(Icons.Outlined.History, SettingsRowEmoji.NOTE) },
-                )
+            else -> {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = AppSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                ) {
+                    Text(
+                        "No changes to show yet",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSurface,
+                    )
+                    Text(
+                        "Once a release is published, what it changed is listed here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
 }
 
-/** One version of the changelog: its name, when it came out and how many changes it made, opening to the changes themselves. */
+/** Subtle notice shown above cached release notes when refreshing from GitHub fails. */
 @Composable
-private fun ChangelogRow(entry: ChangelogEntry, installed: InstalledApp, initiallyOpen: Boolean) {
-    var open by rememberSaveable(entry.versionCode) { mutableStateOf(initiallyOpen) }
+private fun OfflineNotice(onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        shape = AppRadius.rMd,
+        color = scheme.surfaceContainerHigh,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = AppSpacing.md, end = AppSpacing.xs, top = AppSpacing.sm, bottom = AppSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+        ) {
+            Text(
+                "Couldn't refresh the changelog just now, so these are the changes NormPix saved earlier.",
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onRetry) { Text("Retry") }
+        }
+    }
+}
+
+/** One release section in the continuous changelog document: version heading, status tag, release date, and formatted notes. */
+@Composable
+private fun ChangelogReleaseBlock(entry: ChangelogEntry, installed: InstalledApp) {
+    val scheme = MaterialTheme.colorScheme
     val blocks = remember(entry.notes) { ReleaseNotes.parse(entry.notes) }
     val changes = ReleaseNotes.changes(blocks)
     val summary = listOfNotNull(
@@ -146,34 +266,40 @@ private fun ChangelogRow(entry: ChangelogEntry, installed: InstalledApp, initial
         if (changes > 0) "$changes ${if (changes == 1) "change" else "changes"}" else null,
     ).joinToString(" · ")
     Column(Modifier.fillMaxWidth()) {
-        ListRow(
-            headline = "Version ${entry.versionName}",
-            supporting = summary.ifEmpty { null },
-            trailing = {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)) {
-                    when {
-                        entry.versionCode > installed.versionCode -> VersionPill("New", emphasized = true)
-                        entry.versionCode == installed.versionCode -> VersionPill("Installed", emphasized = false)
-                    }
-                    val turn by animateFloatAsState(if (open) 180f else 0f, label = "changelog_chevron")
-                    Icon(Icons.Rounded.ExpandMore, contentDescription = null, modifier = Modifier.rotate(turn))
-                }
-            },
-            modifier = Modifier.semantics { stateDescription = if (open) "Expanded" else "Collapsed" },
-            onClick = { open = !open },
-        )
-        RevealVisibility(visible = open) {
-            Box(Modifier.fillMaxWidth().padding(start = AppSpacing.lg, end = AppSpacing.lg, bottom = AppSpacing.lg)) {
-                if (blocks.isEmpty()) {
-                    Text(
-                        "No notes were written for this version.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    ReleaseNotesList(entry.notes)
-                }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+        ) {
+            Text(
+                text = "v${entry.versionName}",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = scheme.onSurface,
+                modifier = Modifier.semantics { heading() },
+            )
+            when {
+                entry.versionCode > installed.versionCode -> VersionPill("New", emphasized = true)
+                entry.versionCode == installed.versionCode -> VersionPill("Installed", emphasized = false)
             }
+        }
+        if (summary.isNotEmpty()) {
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = AppSpacing.xxs),
+            )
+        }
+        Spacer(Modifier.height(AppSpacing.md))
+        if (blocks.isEmpty()) {
+            Text(
+                "No notes were written for this version.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+            )
+        } else {
+            ReleaseNotesList(entry.notes)
         }
     }
 }
@@ -191,7 +317,7 @@ private fun VersionPill(label: String, emphasized: Boolean) {
             label,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = AppSpacing.md - 2.dp, vertical = AppSpacing.xs),
+            modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xxs),
         )
     }
 }

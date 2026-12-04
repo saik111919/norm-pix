@@ -666,7 +666,7 @@ class AppPreferences(private val prefs: SharedPreferences) {
     init {
         // The floating card used to be kept away from "excluded apps", chosen from the apps on the phone; that needed Android's Usage
         // access and was taken out. The list of package names is of no use now, so it is not left on the phone.
-        if (prefs.contains(OBSOLETE_OVERLAY_EXCLUDED)) prefs.edit().remove(OBSOLETE_OVERLAY_EXCLUDED).apply()
+        if (prefs.contains(OBSOLETE_OVERLAY_EXCLUDED)) prefs.edit { remove(OBSOLETE_OVERLAY_EXCLUDED) }
     }
 
     private val _state = MutableStateFlow(read())

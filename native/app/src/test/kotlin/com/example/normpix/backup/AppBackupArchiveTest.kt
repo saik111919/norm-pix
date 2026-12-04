@@ -5,6 +5,7 @@ import com.example.normpix.settings.CustomFont
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
@@ -319,6 +320,22 @@ class AppBackupArchiveTest {
     fun `the app's parts are written with a photo and a font only under the names the app uses`() {
         val bytes = write(partsOf(photos = listOf(file("not-a-photo.jpg", jpeg)), fonts = listOf(file("evil.ttf", font))))
         assertEquals(listOf("normpix-backup.json", "pictures/$pictureName", "app/manifest.json", "app/settings.json", "app/reminders.json", "app/cards.json"), entryNames(bytes))
+    }
+
+    @Test
+    fun `an animated gif profile photo restores cleanly even when the stream delivers one byte at a time`() {
+        val gif = "GIF89a".toByteArray(Charsets.US_ASCII) + byteArrayOf(1, 0, 1, 0, 0, 0, 0, 0x3B)
+        val gifName = "photo-1760000000001.gif"
+        val bytes = zipOf(
+            FinanceBackupArchive.BACKUP_ENTRY to "{}".toByteArray(),
+            MANIFEST to manifestText.toByteArray(),
+            "app/profile/$gifName" to gif,
+        )
+        val trickle = object : FilterInputStream(ByteArrayInputStream(bytes)) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(len, 1))
+        }
+        val app = assertNotNull(AppBackupArchive.read(trickle, File(dir, "gif-trickle")).app)
+        assertContentEquals(gif, app.profilePhotos.getValue(gifName).readBytes())
     }
 
     private companion object {

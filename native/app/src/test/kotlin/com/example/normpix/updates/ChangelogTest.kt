@@ -85,6 +85,45 @@ class ChangelogTest {
         assertEquals(2, ReleaseNotes.changes(blocks))
     }
 
+    @Test
+    fun `styled notes preserve heading levels, ordered markers, rules, and inline bold or code`() {
+        val notes = """
+            ## Added
+            #### Details
+            - **Wallet**: Added `PassVault` with *fast* lookup and [docs](https://example.com)
+            1. First __step__
+            ---
+            Plain paragraph
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                StyledNoteBlock.Heading(2, listOf(NoteSpan.Plain("Added"))),
+                StyledNoteBlock.Heading(4, listOf(NoteSpan.Plain("Details"))),
+                StyledNoteBlock.Change(
+                    spans = listOf(
+                        NoteSpan.Bold("Wallet"),
+                        NoteSpan.Plain(": Added "),
+                        NoteSpan.Code("PassVault"),
+                        NoteSpan.Plain(" with "),
+                        NoteSpan.Italic("fast"),
+                        NoteSpan.Plain(" lookup and docs"),
+                    ),
+                    marker = "•",
+                ),
+                StyledNoteBlock.Change(
+                    spans = listOf(
+                        NoteSpan.Plain("First "),
+                        NoteSpan.Bold("step"),
+                    ),
+                    marker = "1.",
+                ),
+                StyledNoteBlock.Rule,
+                StyledNoteBlock.Paragraph(listOf(NoteSpan.Plain("Plain paragraph"))),
+            ),
+            ReleaseNotes.parseStyled(notes),
+        )
+    }
+
     // ------------------------------------------------------------ the list of releases
 
     @Test

@@ -21,8 +21,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.contentDataType
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -64,7 +67,15 @@ internal class BackupLock private constructor(val password: String?, private val
     companion object {
         val None = BackupLock(null, null)
 
-        fun with(password: String) = BackupLock(password, LockedFile.locker(password.toCharArray()))
+        fun with(password: String): BackupLock {
+            val chars = password.toCharArray()
+            val locker = try {
+                LockedFile.locker(chars)
+            } finally {
+                chars.fill('\u0000')
+            }
+            return BackupLock(password, locker)
+        }
     }
 }
 
@@ -90,7 +101,9 @@ internal class BackupSource(val stream: InputStream, val password: String?) {
     fun finish() {
         if (password == null) return
         val sink = ByteArray(8 * 1024)
-        while (stream.read(sink) >= 0) Unit
+        while (stream.read(sink) >= 0) {
+            // Drain to authenticate the final STREAM chunk.
+        }
     }
 }
 
@@ -129,7 +142,14 @@ internal suspend fun AppOverlays.openBackup(input: InputStream): BackupSource? {
         val shownError = error
         val password = sheet<String> { dismiss -> BackupPasswordSheet(error = shownError, onDone = dismiss) } ?: return null
         val unlocked = loading("Opening the backup") {
-            withContext(Dispatchers.Default) { Unlocked(locked.unlock(password.toCharArray())) }
+            withContext(Dispatchers.Default) {
+                val chars = password.toCharArray()
+                try {
+                    Unlocked(locked.unlock(chars))
+                } finally {
+                    chars.fill('\u0000')
+                }
+            }
         } ?: return null
         val stream = unlocked.stream
         if (stream != null) return BackupSource(stream, password)
@@ -195,7 +215,7 @@ internal fun BackupLockSheet(what: String, onDone: (LockChoice?) -> Unit) {
                     password = it
                     problem = null
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
                 label = { Text("Password") },
                 singleLine = true,
                 visualTransformation = transformation,
@@ -211,7 +231,7 @@ internal fun BackupLockSheet(what: String, onDone: (LockChoice?) -> Unit) {
                     again = it
                     problem = null
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
                 label = { Text("Password again") },
                 singleLine = true,
                 visualTransformation = transformation,
@@ -264,7 +284,7 @@ internal fun BackupPasswordSheet(error: String?, onDone: (String?) -> Unit) {
                 password = it
                 problem = null
             },
-            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDataType = ContentDataType.None },
             label = { Text("Password") },
             singleLine = true,
             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),

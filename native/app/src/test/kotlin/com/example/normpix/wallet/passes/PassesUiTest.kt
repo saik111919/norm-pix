@@ -1,6 +1,7 @@
 package com.example.normpix.wallet.passes
 
 import android.net.Uri
+import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -146,5 +147,18 @@ class PassesUiTest {
         compose.onNode(SemanticsMatcher("Cult.fit tile") { it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { d -> d.startsWith("Cult.fit") } == true })
             .performClick()
         assertEquals("Cult.fit", opened?.name)
+    }
+
+    @Test
+    fun `sensitive pass number and gift card pin fields opt out of android autofill`() {
+        val gift = StoredPass(
+            kind = PassKind.GiftCard, name = "Voucher", number = "1234567890", format = PassCodeFormat.Code128, pin = "4321",
+            createdAt = now, updatedAt = now,
+        )
+        form(existing = gift)
+        val numberNode = field("Number").fetchSemanticsNode()
+        val pinNode = field("PIN (optional)").fetchSemanticsNode()
+        assertEquals(ContentDataType.None, numberNode.config.getOrNull(SemanticsProperties.ContentDataType))
+        assertEquals(ContentDataType.None, pinNode.config.getOrNull(SemanticsProperties.ContentDataType))
     }
 }

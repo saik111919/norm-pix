@@ -112,9 +112,6 @@ internal const val ONBOARDING_STEPS = 4
 private val ScreenPadding = 20.dp
 private val CardShape = RoundedCornerShape(24.dp)
 
-/** Room the bar of dots and the button takes at the foot, so a step's content ends above it. */
-private val BarRoom = 88.dp
-
 /**
  * The welcome tour a new install opens to: four steps in a pager - what NormPix is and how it should look, who to call you, the
  * reminders' notifications, and where to start - ending in the app. The look is chosen on the first step and shows at once, so the
@@ -164,45 +161,54 @@ fun OnboardingTour(preferences: AppPreferences, onFinished: () -> Unit) {
             .pointerInput(Unit) { detectTapGestures { } }
             .semantics { paneTitle = "Welcome to NormPix" },
     ) {
-        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { step ->
-            val place = StepPlace(offset = { (pager.currentPage - step) + pager.currentPageOffsetFraction }, current = pager.settledPage == step)
-            CompositionLocalProvider(LocalStepPlace provides place) {
-                when (step) {
-                    0 -> LookStep(preferences, prefs)
-                    1 -> ProfileStep(preferences, prefs.profileName, prefs.profileEmoji, prefs.profilePhoto)
-                    2 -> NotificationsStep(preferences, prefs)
-                    else -> StartStep()
+        Column(Modifier.fillMaxSize()) {
+            // Keeps Skip out of the scrolling step viewport so tall steps clip cleanly below it instead of scrolling under it.
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .height(52.dp)
+                    .padding(end = 8.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                if (!onLast) {
+                    TextButton(onClick = onFinished) { Text("Skip") }
                 }
             }
-        }
-        if (!onLast) {
-            TextButton(
-                onClick = onFinished,
-                modifier = Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(end = 8.dp, top = 4.dp),
-            ) { Text("Skip") }
-        }
-        Row(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(start = ScreenPadding, end = ScreenPadding, bottom = 16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            StepDots(current = pager.currentPage)
-            FloatingActionButton(
-                onClick = {
-                    haptics.selection()
-                    if (onLast) onFinished() else scope.launch { pager.animateScrollToPage(pager.currentPage + 1) }
-                },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
+            // Sits strictly between the top bar and the bottom dots/Next button so tall steps scroll cleanly without colliding with either.
+            HorizontalPager(state = pager, modifier = Modifier.weight(1f).fillMaxWidth()) { step ->
+                val place = StepPlace(offset = { (pager.currentPage - step) + pager.currentPageOffsetFraction }, current = pager.settledPage == step)
+                CompositionLocalProvider(LocalStepPlace provides place) {
+                    when (step) {
+                        0 -> LookStep(preferences, prefs)
+                        1 -> ProfileStep(preferences, prefs.profileName, prefs.profileEmoji, prefs.profilePhoto)
+                        2 -> NotificationsStep(preferences, prefs)
+                        else -> StartStep()
+                    }
+                }
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(start = ScreenPadding, end = ScreenPadding, top = 12.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    if (onLast) Icons.Rounded.Check else Icons.AutoMirrored.Rounded.ArrowForward,
-                    contentDescription = if (onLast) "Start using NormPix" else "Next",
-                )
+                StepDots(current = pager.currentPage)
+                FloatingActionButton(
+                    onClick = {
+                        haptics.selection()
+                        if (onLast) onFinished() else scope.launch { pager.animateScrollToPage(pager.currentPage + 1) }
+                    },
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
+                    Icon(
+                        if (onLast) Icons.Rounded.Check else Icons.AutoMirrored.Rounded.ArrowForward,
+                        contentDescription = if (onLast) "Start using NormPix" else "Next",
+                    )
+                }
             }
         }
     }
@@ -250,8 +256,7 @@ private fun Step(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(start = ScreenPadding, end = ScreenPadding, top = 56.dp, bottom = BarRoom + 24.dp),
+            .padding(start = ScreenPadding, end = ScreenPadding, top = 4.dp, bottom = 16.dp),
     ) {
         Hero {
             BoxWithConstraints {

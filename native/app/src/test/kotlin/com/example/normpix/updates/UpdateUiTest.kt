@@ -766,34 +766,32 @@ class UpdateUiTest {
     }
 
     @Test
-    fun `the changelog page lists what every version changed, the installed one open and marked`() {
+    fun `the changelog page renders Komikku-style header, open release feed, Open in browser, and pinned OK button`() {
         publishChangelog()
         val environment = environment(updater())
         compose.setContent { environment.Content { ChangelogPage() } }
-        waitFor("Version 1.0.2")
-        compose.onNodeWithText("Changelog").assertIsDisplayed()
-        // What the phone has is read first: open, as a list of its changes under their heading.
+        waitFor("v1.0.2")
+        compose.onNodeWithText("Latest: v1.0.3 · Current: v1.0.2").assertIsDisplayed()
+        compose.onNodeWithText("v1.0.3").assertIsDisplayed()
+        compose.onNodeWithText("New").assertIsDisplayed()
+        // All published versions flow open in one continuous Markdown feed without accordion toggles.
+        compose.onNodeWithText("Notes for 1.0.3").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("v1.0.2").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Installed").assertExists()
+        compose.onNodeWithText("2 changes", substring = true).assertExists()
         compose.onNodeWithText("Notes for 1.0.2").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("A second change in 1.0.2").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("What's new").assertIsDisplayed()
-        compose.onNodeWithText("2 changes", substring = true).assertExists()
-        compose.onNodeWithText("Installed").assertExists()
-        // The newer one is marked and shut: its notes are a tap away.
-        compose.onNodeWithText("New").assertExists()
-        absent("Notes for 1.0.3")
-        absent("Notes for 1.0.1")
-    }
+        compose.onNodeWithText("v1.0.1").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Notes for 1.0.1").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Open in browser").performScrollTo().assertIsDisplayed()
 
-    @Test
-    fun `a version opens to its changes when tapped, and shuts again`() {
-        publishChangelog()
-        val environment = environment(updater())
-        compose.setContent { environment.Content { ChangelogPage() } }
-        waitFor("Version 1.0.1")
-        scrollTap("Version 1.0.1")
-        waitFor("Notes for 1.0.1")
-        scrollTap("Version 1.0.1")
-        compose.waitUntil(5_000) { compose.onAllNodesWithText("Notes for 1.0.1").fetchSemanticsNodes().isEmpty() }
+        // Full-width OK button stays pinned at the foot of the screen and closes the changelog.
+        val screen = compose.onRoot().getBoundsInRoot()
+        val ok = boundsOf("OK")
+        assertTrue(ok.top > screen.top + screen.height / 2, "OK sits at the foot: $ok in $screen")
+        assertTrue(ok.width > screen.width * 0.8f, "OK spans the width: ${ok.width} of ${screen.width}")
+        tap("OK")
+        assertEquals(1, environment.navigator.backs)
     }
 
     @Test
@@ -802,6 +800,7 @@ class UpdateUiTest {
         val environment = environment(updater())
         compose.setContent { environment.Content { ChangelogPage() } }
         waitFor("What 1.0.2 brought")
+        compose.onNodeWithText("Latest: v1.0.2 · Current: v1.0.2").assertIsDisplayed()
         compose.onNodeWithText("What 1.0.2 brought").performScrollTo().assertIsDisplayed()
     }
 
@@ -817,7 +816,7 @@ class UpdateUiTest {
 
         network.answer(Releases.HISTORY, Releases.list(Releases.note("1.0.2", "- Back online")))
         scrollTap("Couldn't load the changelog")
-        waitFor("Version 1.0.2")
+        waitFor("v1.0.2")
         assertTrue(network.asked.count { it == Releases.HISTORY } > asked, "the tap asked GitHub again")
         absent("Couldn't load the changelog")
     }
@@ -828,7 +827,7 @@ class UpdateUiTest {
         network.fail(Releases.HISTORY, java.net.UnknownHostException("api.github.com"))
         val environment = environment(updater(changelogs = MemoryChangelogStore(listOf(saved))))
         compose.setContent { environment.Content { ChangelogPage() } }
-        waitFor("Version 1.0.2")
+        waitFor("v1.0.2")
         compose.onNodeWithText("Saved words").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Couldn't refresh the changelog just now", substring = true).performScrollTo().assertIsDisplayed()
         absent("Couldn't load the changelog")
@@ -839,7 +838,7 @@ class UpdateUiTest {
         network.answer(Releases.HISTORY, Releases.list(Releases.note("1.0.2", "")))
         val environment = environment(updater())
         compose.setContent { environment.Content { ChangelogPage() } }
-        waitFor("Version 1.0.2")
+        waitFor("v1.0.2")
         compose.onNodeWithText("No notes were written for this version.").performScrollTo().assertIsDisplayed()
     }
 

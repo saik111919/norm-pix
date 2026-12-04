@@ -224,6 +224,7 @@ fun ProfilePage() {
             container.lock.expectExternalActivity()
             chooser.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         } catch (_: Exception) {
+            container.lock.cancelExternalActivity()
             photoProblem = "Couldn't open your pictures on this phone."
         }
     }

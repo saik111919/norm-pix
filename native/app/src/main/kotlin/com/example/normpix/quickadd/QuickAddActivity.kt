@@ -7,12 +7,14 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.fragment.app.FragmentActivity
 import com.example.normpix.AppContainer
 import com.example.normpix.BuildConfig
 import com.example.normpix.NormPixApplication
 import com.example.normpix.wallet.Authenticator
 import com.example.normpix.wallet.BiometricAuthenticator
+import com.example.normpix.widgets.WidgetRequest
 
 /**
  * The new-transaction sheet over whatever app the user is in, without opening NormPix itself: what an app's **Share** to NormPix
@@ -86,7 +88,12 @@ class QuickAddActivity : FragmentActivity() {
     }
 
     private fun offer(intent: Intent?) {
-        quickAddRequestOf(intent, packageName)?.let(requests::offer)
+        quickAddRequestOf(intent, packageName)?.let { request ->
+            if (request is QuickAddRequest.Add) {
+                runCatching { ShortcutManagerCompat.reportShortcutUsed(this, WidgetRequest.Add(request.type).key) }
+            }
+            requests.offer(request)
+        }
     }
 
     // `container.host.visible` is left alone on purpose (2026-11-16 review): it says the MAIN screen is in front, and the NFC card

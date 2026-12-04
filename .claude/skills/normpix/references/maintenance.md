@@ -21,8 +21,8 @@ When a fact drifts: fix the prose that mentions it **first**, then change the va
 nothing needed changing.
 
 <!-- facts:begin -->
-verified_commit=2361d714
-verified_date=2026-11-19
+verified_commit=8cea5d55
+verified_date=2026-12-03
 versionName=1.6.0
 finance_db_version=18
 reminders_db_version=2

@@ -84,7 +84,11 @@ class FileCardVault(
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, keys.key(), GCMParameterSpec(TAG_BYTES * 8, raw, 0, IV_BYTES))
                 val clear = cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES)
-                val array = Json.parseToJsonElement(clear.toString(Charsets.UTF_8)) as JsonArray
+                val array = try {
+                    Json.parseToJsonElement(clear.toString(Charsets.UTF_8)) as JsonArray
+                } finally {
+                    clear.fill(0)
+                }
                 array.map { StoredCard.fromJson(it as JsonObject) }
             } catch (e: Exception) {
                 throw CardVaultException("The card vault can't be read on this device.", e)
@@ -97,9 +101,13 @@ class FileCardVault(
             try {
                 val clear = Json.encodeToString(JsonElement.serializer(), JsonArray(cards.map { it.toJson() }))
                     .toByteArray(Charsets.UTF_8)
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.ENCRYPT_MODE, keys.key())
-                val sealed = cipher.iv + cipher.doFinal(clear)
+                val sealed = try {
+                    val cipher = Cipher.getInstance(TRANSFORMATION)
+                    cipher.init(Cipher.ENCRYPT_MODE, keys.key())
+                    cipher.iv + cipher.doFinal(clear)
+                } finally {
+                    clear.fill(0)
+                }
                 val temp = File(file.parentFile, file.name + ".tmp")
                 temp.writeBytes(sealed)
                 if (!temp.renameTo(file)) {

@@ -38,8 +38,11 @@ import kotlinx.coroutines.launch
 fun openAndroidPage(container: AppContainer, context: Context, intent: Intent?, hint: String? = null) {
     container.lock.expectExternalActivity()
     val first = intent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    if (first == null || runCatching { context.startActivity(first) }.isFailure) {
-        runCatching { context.startActivity(ReminderAccess.appDetailsIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    val opened = (first != null && runCatching { context.startActivity(first) }.isSuccess) ||
+        runCatching { context.startActivity(ReminderAccess.appDetailsIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+    if (!opened) {
+        container.lock.cancelExternalActivity()
+        return
     }
     if (hint != null) android.widget.Toast.makeText(context.applicationContext, hint, android.widget.Toast.LENGTH_LONG).show()
 }

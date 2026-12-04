@@ -47,7 +47,10 @@ import java.nio.charset.StandardCharsets
 /** What reading one tapped tag produced. */
 sealed interface NfcTagRead {
     /** A NormPix card: another phone sharing one (opened from the sealed exchange), or a tag written by NormPix. */
-    data class NormPixPayload(val payload: String) : NfcTagRead
+    data class NormPixPayload(val payload: String) : NfcTagRead {
+        // Never print card data to logs or crash reports.
+        override fun toString(): String = "NormPixPayload(redacted)"
+    }
 
     /** A phone running NormPix was sharing, but no card came: why. */
     data class ShareFailed(val problem: ShareProblem) : NfcTagRead

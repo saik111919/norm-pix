@@ -338,6 +338,7 @@ fun DataSettingsPage() {
         ListRow(
             headline = title,
             supporting = subtitle,
+            supportingMaxLines = 4,
             headlineColor = color,
             enabled = busy == null && enabled,
             onClick = onClick,

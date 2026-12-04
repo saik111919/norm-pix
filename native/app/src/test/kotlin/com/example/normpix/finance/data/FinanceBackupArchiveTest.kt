@@ -3,13 +3,17 @@ package com.example.normpix.finance.data
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
 import java.nio.file.Files
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -65,5 +69,41 @@ class FinanceBackupArchiveTest {
     @Test
     fun `a json backup is not taken for a full one`() {
         assertFalse(FinanceBackupArchive.isArchive("""{"fo""".toByteArray()))
+    }
+
+    @Test
+    fun `a valid jpeg picture is still read when the stream delivers one byte at a time`() {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            zip.putNextEntry(ZipEntry(FinanceBackupArchive.BACKUP_ENTRY))
+            zip.write("{}".toByteArray())
+            zip.closeEntry()
+            zip.putNextEntry(ZipEntry("pictures/$name"))
+            zip.write(jpeg)
+            zip.closeEntry()
+        }
+        val trickle = object : FilterInputStream(ByteArrayInputStream(out.toByteArray())) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(len, 1))
+        }
+        val read = FinanceBackupArchive.read(trickle, File(dir, "trickle"))
+        assertEquals(setOf(name), read.pictures.keys)
+        assertContentEquals(jpeg, read.pictures.getValue(name).readBytes())
+    }
+
+    @Test
+    fun `too many pictures in one backup archive is refused`() {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            zip.putNextEntry(ZipEntry(FinanceBackupArchive.BACKUP_ENTRY))
+            zip.write("{}".toByteArray())
+            zip.closeEntry()
+            repeat(FinanceBackupArchive.MAX_PICTURES + 1) {
+                zip.putNextEntry(ZipEntry("pictures/pic-${UUID.randomUUID()}.jpg"))
+                zip.write(jpeg)
+                zip.closeEntry()
+            }
+        }
+        val err = assertFailsWith<IOException> { FinanceBackupArchive.read(ByteArrayInputStream(out.toByteArray()), File(dir, "many")) }
+        assertEquals(FinanceBackupArchive.TOO_LARGE, err.message)
     }
 }

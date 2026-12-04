@@ -82,6 +82,14 @@ class DownloadLinkTest {
     }
 
     @Test
+    fun `releasesPage builds only valid GitHub releases links`() {
+        assertEquals("https://github.com/owner/normpix/releases", DownloadLink.releasesPage("owner/normpix"))
+        for (bad in listOf("", "owner", "owner/repo/extra", "../repo", "owner/..", "owner/repo?x=1", "owner/repo#frag")) {
+            assertNull(DownloadLink.releasesPage(bad), bad)
+        }
+    }
+
+    @Test
     fun `a port, credentials, a query or a fragment is refused`() {
         for (url in listOf(
             "https://github.com:8443/$REPO/releases/download/v1.0.3/NormPix-1.0.3.apk",
@@ -117,6 +125,9 @@ class DownloadLinkTest {
             "https://github.com/$REPO",
             "https://github.com/$REPO/archive/refs/heads/main.zip",
             "https://github.com/$REPO/raw/main/NormPix.apk",
+            "$base/download/v1.0.3/update.json",
+            "$base/download/v1.0.3/notes.txt",
+            "$base/download/v1.0.3/.apk",
         )) {
             assertNull(trusted(url), url)
         }
@@ -186,6 +197,7 @@ class BrowserDownloadOpenerTest {
         assertEquals(Intent.ACTION_VIEW, launched.action)
         assertEquals(APK_URL, launched.dataString)
         assertTrue(isTab(launched), "a Custom Tab: the browser's own tab over NormPix")
+        assertTrue(Intent.CATEGORY_BROWSABLE in launched.categories.orEmpty(), "only browsable apps may take the update link")
         assertEquals(CustomTabsIntent.COLOR_SCHEME_DARK, launched.getIntExtra(CustomTabsIntent.EXTRA_COLOR_SCHEME, -1))
         assertEquals(dark.toolbarColor, launched.getIntExtra(CustomTabsIntent.EXTRA_TOOLBAR_COLOR, 0))
         assertEquals(dark.toolbarColor, launched.getIntExtra(CustomTabsIntent.EXTRA_NAVIGATION_BAR_COLOR, 0))

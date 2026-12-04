@@ -20,6 +20,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.example.normpix.BuildConfig
 import com.example.normpix.NormPixApplication
 import com.example.normpix.ui.theme.Appearance
 import com.example.normpix.ui.theme.NormPixTheme
@@ -37,6 +38,9 @@ import com.example.normpix.ui.theme.NormPixTheme
 class ReminderAlertActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (BuildConfig.SECURE_WINDOW) {
+            window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        }
         showOverTheLockScreen()
         enableEdgeToEdge()
         val id = intent?.getLongExtra(ReminderNotifications.EXTRA_REMINDER_ID, -1) ?: -1

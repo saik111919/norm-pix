@@ -156,7 +156,9 @@ fun WidgetsSettingsPage() {
                                         // Android's own page for it comes over NormPix: coming back from it is not leaving.
                                         container.lock.expectExternalActivity()
                                         val settings = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, "package:${context.packageName}".toUri())
-                                        runCatching { context.startActivity(settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                                        if (runCatching { context.startActivity(settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isFailure) {
+                                            container.lock.cancelExternalActivity()
+                                        }
                                     }
                                 },
                             )
@@ -171,6 +173,7 @@ fun WidgetsSettingsPage() {
                             // The launcher's own dialog comes over NormPix: coming back from it is not leaving.
                             container.lock.expectExternalActivity()
                             if (!WidgetPinning.request(context, widget)) {
+                                container.lock.cancelExternalActivity()
                                 snackbars.show("Your launcher didn't take the request. Press and hold the home screen, then choose Widgets.")
                             }
                         },

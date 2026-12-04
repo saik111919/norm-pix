@@ -21,8 +21,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.ContentDataType
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.contentDataType
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -223,7 +226,14 @@ internal class CardsTransferFlows(
             CardsPasswordSheet(forExport = true, cardCount = cards.size, onDone = dismiss, withCvv = cards.any { it.hasCvv })
         } ?: return null
         return overlays.loading("Locking the file") {
-            withContext(Dispatchers.Default) { CardsTransfer.encode(cards, password.toCharArray(), exportedAt = now, passes = passes) }
+            withContext(Dispatchers.Default) {
+                val chars = password.toCharArray()
+                try {
+                    CardsTransfer.encode(cards, chars, exportedAt = now, passes = passes)
+                } finally {
+                    chars.fill('\u0000')
+                }
+            }
         }
     }
 
@@ -236,7 +246,14 @@ internal class CardsTransferFlows(
     suspend fun unlock(text: String, alone: Boolean = true, password: String? = null): CardsTransfer.Result.Cards? {
         if (password != null) {
             val result = overlays.loading("Opening the saved cards") {
-                withContext(Dispatchers.Default) { CardsTransfer.decode(text, password.toCharArray()) }
+                withContext(Dispatchers.Default) {
+                    val chars = password.toCharArray()
+                    try {
+                        CardsTransfer.decode(text, chars)
+                    } finally {
+                        chars.fill('\u0000')
+                    }
+                }
             } ?: return null
             when (result) {
                 is CardsTransfer.Result.Cards -> return result
@@ -254,7 +271,14 @@ internal class CardsTransferFlows(
                 CardsPasswordSheet(forExport = false, cardCount = 0, onDone = dismiss, error = shownError)
             } ?: return null
             val result = overlays.loading("Opening the file") {
-                withContext(Dispatchers.Default) { CardsTransfer.decode(text, password.toCharArray()) }
+                withContext(Dispatchers.Default) {
+                    val chars = password.toCharArray()
+                    try {
+                        CardsTransfer.decode(text, chars)
+                    } finally {
+                        chars.fill('\u0000')
+                    }
+                }
             } ?: return null
             when (result) {
                 is CardsTransfer.Result.Cards -> return result
@@ -325,7 +349,14 @@ internal class CardsTransferFlows(
         }
         val file = if (backupPassword != null) {
             overlays.loading("Locking your cards") {
-                withContext(Dispatchers.Default) { CardsTransfer.encode(cards, backupPassword.toCharArray(), exportedAt = now, passes = passes) }
+                withContext(Dispatchers.Default) {
+                    val chars = backupPassword.toCharArray()
+                    try {
+                        CardsTransfer.encode(cards, chars, exportedAt = now, passes = passes)
+                    } finally {
+                        chars.fill('\u0000')
+                    }
+                }
             }
         } else {
             lock(cards, now, passes)
@@ -404,7 +435,7 @@ internal fun CardsPasswordSheet(
                 password = it
                 problem = null
             },
-            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDataType = ContentDataType.None },
             label = { Text("Password") },
             singleLine = true,
             visualTransformation = transformation,
@@ -424,7 +455,7 @@ internal fun CardsPasswordSheet(
                     again = it
                     problem = null
                 },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
                 label = { Text("Password again") },
                 singleLine = true,
                 visualTransformation = transformation,
