@@ -48,7 +48,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
@@ -534,8 +536,16 @@ private fun AppNavigation(
         container.reminderAlerts.value = null
         navigator.openReminderAlert(id)
     }
-    LaunchedEffect(container.reminders) {
-        container.reminders.onDue.collect { reminder -> reminder.id?.let { container.reminderAlerts.value = it } }
+    // Only while NormPix is in front: one coming due in the background is its notification's (and the card's) to tell - an alert
+    // screen saved up for later would come up hours on, for a reminder long since dealt with. Allow notifications off means nothing
+    // alerts, this screen included.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(container.reminders, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            container.reminders.onDue.collect { reminder ->
+                if (container.preferences.state.value.notificationsEnabled) reminder.id?.let { container.reminderAlerts.value = it }
+            }
+        }
     }
 
     // A tapped card-expiry notification: show Wallet, where each card says what it needs.

@@ -150,6 +150,26 @@ class AndroidExpiryTest {
     }
 
     @Test
+    fun withNotificationsSwitchedOffInTheAppNothingIsShownAndTheTrackerKnows() {
+        // Settings > Notifications > "Allow notifications" off: a card's expiry is one of NormPix's notifications too.
+        val prefs = (context as NormPixApplication).container.preferences
+        prefs.setNotificationsEnabled(false)
+        try {
+            val tracker = tracker()
+            assertFalse(tracker.notificationsEnabled())
+            assertFalse(CardExpiryNotifications.enabled(context))
+            tracker.sync(listOf(card("a", "11", "26")))
+            tracker.onAlarm("a")
+            assertTrue(notifications.allNotifications.isEmpty())
+            val record = PrefsCardExpiryStore(context.getSharedPreferences("android_expiry_test", Context.MODE_PRIVATE)).all()["a"]
+            assertNull(assertNotNull(record).remindedAt, "not told, so not \"reminded\"")
+            assertEquals(CardExpiryPhase.ExpiringSoon, tracker.states.value["a"]!!.phase, "still due: the in-app notice carries it")
+        } finally {
+            prefs.setNotificationsEnabled(true)
+        }
+    }
+
+    @Test
     fun deletingTheCardCancelsItsAlarmAndNotification() {
         val tracker = tracker()
         tracker.sync(listOf(card("a", "11", "26")))

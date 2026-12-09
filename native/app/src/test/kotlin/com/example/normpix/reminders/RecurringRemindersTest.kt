@@ -137,4 +137,75 @@ class RecurringRemindersTest {
         val all = listOf(reminderOf(a, id = 70), reminderOf(b, id = 71))
         assertEquals(listOf(70L), RecurringReminders.about(all, 7).map { it.id })
     }
+
+    // ---------------------------------------------------------------- a change of type, of the next day; the end of a month
+
+    @Test
+    fun anExpenseThatBecomesIncomeHasItsReminderSayReceived() {
+        val before = rule()
+        val reminder = reminderOf(before)
+        assertEquals(ReminderCategory.Payments, reminder.category)
+        val after = before.copy(type = TransactionType.Income)
+        val changed = assertIs<RecurringReminders.Step.Change>(
+            RecurringReminders.stepsAfterSave(after, before, listOf(reminder), words, now).single(),
+        ).reminder
+        assertEquals(ReminderCategory.Income, changed.category, "\"Mark as received\", not \"paid\", for money coming in")
+        assertEquals(reminder.dueAt, changed.dueAt, "the schedule is the same")
+    }
+
+    @Test
+    fun aCategoryThePersonChoseStaysWhenTheTypeChanges() {
+        val before = rule()
+        val mine = reminderOf(before).copy(category = ReminderCategory.Personal)
+        val steps = RecurringReminders.stepsAfterSave(before.copy(type = TransactionType.Income), before, listOf(mine), words, now)
+        // The line under it was NormPix's, so it is rewritten; the category was theirs, so it stays.
+        val changed = assertIs<RecurringReminders.Step.Change>(steps.single()).reminder
+        assertEquals(ReminderCategory.Personal, changed.category)
+    }
+
+    @Test
+    fun movingOnlyTheNextDayMovesTheReminder() {
+        // "Skip this one": the schedule is the same, but the next payment is a month later; the reminder must not ring for the
+        // one skipped.
+        val before = rule()
+        val reminder = reminderOf(before)
+        assertEquals(LocalDateTime.of(2026, 12, 1, 9, 0), reminder.dueAt)
+        val after = before.copy(nextDate = LocalDateTime.of(2027, 1, 1, 0, 0))
+        val changed = assertIs<RecurringReminders.Step.Change>(
+            RecurringReminders.stepsAfterSave(after, before, listOf(reminder), words, now).single(),
+        ).reminder
+        assertEquals(LocalDateTime.of(2027, 1, 1, 9, 0), changed.dueAt)
+    }
+
+    private fun repeatOf(start: LocalDateTime, next: LocalDateTime, frequency: RecurrenceFrequency = RecurrenceFrequency.Monthly) =
+        ReminderDrafts.reminderRepeatFor(rule(frequency = frequency, next = next).copy(startDate = start))
+
+    @Test
+    fun aPaymentOnThe31stKeepsItsReminderOnThe31st_afterAShortMonth() {
+        // Its next date says 28 Feb, the last day there is; the payment is on 31 March again, and so must the reminder be.
+        assertEquals(31, repeatOf(LocalDateTime.of(2027, 1, 31, 0, 0), LocalDateTime.of(2027, 2, 28, 0, 0)).dayOfMonth)
+        assertEquals(31, repeatOf(LocalDateTime.of(2026, 12, 31, 0, 0), LocalDateTime.of(2027, 4, 30, 0, 0)).dayOfMonth)
+        assertEquals(29, repeatOf(LocalDateTime.of(2027, 1, 29, 0, 0), LocalDateTime.of(2027, 2, 28, 0, 0)).dayOfMonth)
+    }
+
+    @Test
+    fun aYearlyPaymentOn29FebruaryKeepsItsDay() {
+        val repeat = repeatOf(LocalDateTime.of(2028, 2, 29, 0, 0), LocalDateTime.of(2029, 2, 28, 0, 0), RecurrenceFrequency.Yearly)
+        assertEquals(RepeatKind.Months, repeat.kind)
+        assertEquals(12, repeat.intervalMonths)
+        assertEquals(29, repeat.dayOfMonth)
+        // Which, in a year with no 29 February, falls on the 28th as the payment does.
+        assertEquals(
+            LocalDateTime.of(2030, 2, 28, 9, 0),
+            repeat.nextOccurrence(LocalDateTime.of(2029, 2, 28, 9, 0)),
+        )
+    }
+
+    @Test
+    fun aDayInTheMiddleOfTheMonthIsTheNextDatesDay() {
+        // Started on the 11th, its next date moved to the 5th by an edit: the 5th it is (not the 11th, nor the last day).
+        assertEquals(5, repeatOf(LocalDateTime.of(2026, 8, 11, 0, 0), LocalDateTime.of(2026, 11, 5, 0, 0)).dayOfMonth)
+        // And a payment that falls on the 30th of a 31-day month is on the 30th.
+        assertEquals(30, repeatOf(LocalDateTime.of(2026, 1, 31, 0, 0), LocalDateTime.of(2026, 10, 30, 0, 0)).dayOfMonth)
+    }
 }

@@ -104,12 +104,15 @@ internal fun reminderBanners(): List<Banner> {
     val flows = rememberReminderFlows()
     return remindersState.overdue().map { reminder ->
         Banner(
-            key = "reminder-${reminder.id ?: reminder.title}",
+            // One key per time it came due: the next time of a repeating reminder, or a snooze run out, is news again - not a
+            // notification "already seen" because yesterday's was.
+            key = "reminder-${reminder.id ?: reminder.title}-${reminder.effectiveDueAt}",
             tone = StatusTone.Error,
             icon = reminder.category.icon,
             eyebrow = "Overdue",
             title = reminder.title,
-            message = reminder.category.label,
+            // The person's own name for a custom category, not "Custom".
+            message = reminder.categoryLabel,
             figure = BannerFigure(
                 title = "Late by",
                 figure = formatOverdueLong(reminder.effectiveDueAt),
@@ -228,7 +231,8 @@ internal fun cardExpiryBanners(): List<Banner> {
     LaunchedEffect(cardsState, container.expiry, prefs.walletCardsEnabled) {
         if (prefs.walletCardsEnabled) (cardsState as? CardsState.Ready)?.let { container.expiry.sync(it.cards) }
     }
-    var notificationsOn by remember { mutableStateOf(container.expiry.notificationsEnabled()) }
+    // Read again when Allow notifications is switched (here or in Settings), as well as on coming back from Android's settings.
+    var notificationsOn by remember(prefs.notificationsEnabled) { mutableStateOf(container.expiry.notificationsEnabled()) }
     LifecycleResumeEffect(container.expiry) {
         notificationsOn = container.expiry.notificationsEnabled() // may have been changed in system settings
         onPauseOrDispose {}

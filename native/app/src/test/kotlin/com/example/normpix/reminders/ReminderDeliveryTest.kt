@@ -167,6 +167,88 @@ class ReminderDeliveryTest {
         assertFalse(ReminderOverlay.isShowing, "nothing alerts while notifications are off")
     }
 
+    // ---------------------------------------------------------------- the card is never instead of the notification
+
+    private fun deliverWithEverythingOnForTheCard() {
+        val prefs = (context as NormPixApplication).container.preferences
+        prefs.setReminderOverlayEnabled(true)
+        ShadowSettings.setCanDrawOverlays(true)
+        ReminderDelivery.deliver(context, reminder())
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+    }
+
+    @Test
+    fun withoutThePermissionToNotifyNoCardComesEither() {
+        shadowOf(context as Application).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        deliverWithEverythingOnForTheCard()
+        assertNull(notifications.getNotification(7))
+        assertFalse(ReminderOverlay.isShowing, "a card with no notification behind it would be a replacement, not an extra")
+    }
+
+    @Test
+    fun withNotificationsBlockedByAndroidNoCardComesEither() {
+        notifications.setNotificationsEnabled(false)
+        deliverWithEverythingOnForTheCard()
+        assertFalse(ReminderOverlay.isShowing)
+    }
+
+    @Test
+    fun withTheRemindersChannelTurnedOffNothingAlerts() {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            android.app.NotificationChannel(ReminderNotifications.CHANNEL_ID, "Reminders", NotificationManager.IMPORTANCE_NONE),
+        )
+        assertFalse(ReminderNotifications.canPost(context), "the channel is off in Android's settings")
+        deliverWithEverythingOnForTheCard()
+        assertNull(notifications.getNotification(7))
+        assertFalse(ReminderOverlay.isShowing)
+    }
+
+    // ---------------------------------------------------------------- the floating card's buttons and its dismissal
+
+    private fun showCardFor(id: Long, onAction: (ReminderCardAction) -> Unit = {}) {
+        ShadowSettings.setCanDrawOverlays(true)
+        ReminderOverlay.show(context, reminder().copy(id = id), onAction)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertTrue(ReminderOverlay.isShowing)
+    }
+
+    @Test
+    fun dealingWithOneRemindersNotificationLeavesAnotherRemindersCardUp() {
+        showCardFor(8)
+        ReminderOverlay.dismiss(7)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(ReminderOverlay.isShowing, "reminder 7's notification has nothing to do with reminder 8's card")
+
+        ReminderOverlay.dismiss(8)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertFalse(ReminderOverlay.isShowing, "its own reminder's does")
+    }
+
+    @Test
+    fun aDoubleTapOnTheCardDoesItOnce() {
+        val pressed = mutableListOf<ReminderCardAction>()
+        showCardFor(7) { pressed += it }
+        ReminderOverlay.pressForTest(ReminderCardAction.Done)
+        ReminderOverlay.pressForTest(ReminderCardAction.Done)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertEquals(listOf<ReminderCardAction>(ReminderCardAction.Done), pressed, "a repeating reminder is moved on once, not twice")
+        assertFalse(ReminderOverlay.isShowing)
+    }
+
+    @Test
+    fun aNewCardWhileTheLastIsStillLeavingIsTheOnlyOneOnScreen() {
+        showCardFor(7)
+        ReminderOverlay.dismiss()
+        org.robolectric.shadows.ShadowLooper.idleMainLooper() // its exit has started, not finished
+        showCardFor(8)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(ReminderOverlay.isShowing, "the new card stays when the old one's exit would have ended")
+        ReminderOverlay.dismiss(7)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(1, java.util.concurrent.TimeUnit.SECONDS)
+        assertTrue(ReminderOverlay.isShowing, "and it is reminder 8's card that is up")
+    }
+
     @Test
     fun theSampleReminderChangesNothing() {
         // Its buttons are for looking at: Mark as paid on the sample must not reach the stored reminders.

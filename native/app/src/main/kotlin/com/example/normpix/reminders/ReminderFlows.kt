@@ -54,8 +54,12 @@ class ReminderFlows(
 ) : ReminderLauncher {
     private val controller get() = container.reminders
 
-    /** Notifications need a runtime grant on Android 13+; exact alarms a one-time nudge to the system page. */
+    /**
+     * Notifications need a runtime grant on Android 13+; exact alarms a one-time nudge to the system page. Nothing is asked while
+     * Allow notifications is off in Settings: the person chose no alerts, and a permission prompt would say otherwise.
+     */
     private suspend fun ensureAlertAccess() {
+        if (!container.preferences.state.value.notificationsEnabled) return
         if (Build.VERSION.SDK_INT >= 33 && !ReminderNotifications.hasPermission(context)) {
             permissions.request(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -72,8 +76,9 @@ class ReminderFlows(
                 cancelLabel = "Not now",
                 icon = Icons.Outlined.Alarm,
             )
-            // The reminder is re-armed as an exact alarm when NormPix comes back to the foreground.
-            if (open) runCatching { context.startActivity(settings.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            // The reminder is re-armed as an exact alarm when NormPix comes back to the foreground. Opened the way every Android
+            // switch page is: the lock is told NormPix is being left on purpose, and a phone without the page gets the app's details.
+            if (open) com.example.normpix.settings.ui.openAndroidPage(container, context, settings)
         }
     }
 

@@ -18,9 +18,16 @@ object ClockAlarms {
     /** The Clock app's alarm form for [reminder], or null where an alarm cannot say what the reminder does. */
     fun intentFor(reminder: Reminder, now: LocalDateTime = LocalDateTime.now()): Intent? {
         if (reminder.status == ReminderStatus.Completed) return null
-        val days = repeatDays(reminder.repeatRule)
-        val at = if (reminder.repeatRule.repeats) reminder.dueAt else reminder.effectiveDueAt
-        if (reminder.repeatRule.repeats) {
+        val rule = reminder.repeatRule
+        val end = rule.endDate
+        // A repeat that has ended has no alarm left to be.
+        if (rule.repeats && end != null && end.isBefore(now.toLocalDate())) return null
+        // A repeat on its last time (its end comes before another) is a one-time alarm: a clock alarm that repeats has no end, and
+        // would ring on for ever after the reminder stopped.
+        val repeating = rule.repeats && rule.nextOccurrence(reminder.dueAt) != null
+        val days = if (repeating) repeatDays(rule, reminder.dueAt) else null
+        val at = if (repeating) reminder.dueAt else reminder.effectiveDueAt
+        if (repeating) {
             if (days == null) return null
         } else if (!at.isAfter(now) || Duration.between(now, at) > Duration.ofHours(24)) {
             // One time: the Clock app rings at the next such time, which is the reminder's only if that is within a day.
@@ -40,12 +47,13 @@ object ClockAlarms {
 
     /**
      * The days a repeating rhythm falls on, as the Clock app wants them (`Calendar.SUNDAY` = 1 ... `Calendar.SATURDAY` = 7), or null
-     * for one that is not a day-of-the-week rhythm (monthly, yearly, every N days) or that does not repeat.
+     * for one that is not a day-of-the-week rhythm (monthly, yearly, every N days) or that does not repeat. A weekly one with no days
+     * set repeats on the weekday of [dueAt], as the reminder itself does ([RepeatRule.nextOccurrence]).
      */
-    internal fun repeatDays(rule: RepeatRule): List<Int>? = when (rule.kind) {
+    internal fun repeatDays(rule: RepeatRule, dueAt: LocalDateTime): List<Int>? = when (rule.kind) {
         RepeatKind.Daily -> (1..7).map(::calendarDay)
         RepeatKind.Weekdays -> (1..5).map(::calendarDay)
-        RepeatKind.Weekly -> rule.weekdays?.takeIf { it.isNotEmpty() }?.sorted()?.map(::calendarDay)
+        RepeatKind.Weekly -> (rule.weekdays?.takeIf { it.isNotEmpty() } ?: setOf(dueAt.dayOfWeek.value)).sorted().map(::calendarDay)
         else -> null
     }
 

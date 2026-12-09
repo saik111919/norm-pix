@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -115,6 +116,9 @@ fun RepeatField(
     val scheme = MaterialTheme.colorScheme
     val overlays = LocalOverlays.current
     val scope = rememberCoroutineScope()
+    // The payment's editor opens in a sheet of its own, drawn by the overlay host above where the reminder launcher is provided: it
+    // is handed on, or editing, pausing or deleting the payment from here would leave its reminder behind (and offer none).
+    val reminders = LocalReminderLauncher.current
 
     if (ruleId != null) {
         Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -127,7 +131,19 @@ fun RepeatField(
                 modifier = Modifier.weight(1f),
             )
             TextButton(
-                onClick = { scope.launch { overlays.sheet<Boolean> { dismiss -> RecurringEditorSheet(existingId = ruleId, onDone = dismiss) } } },
+                onClick = {
+                    scope.launch {
+                        overlays.sheet<Boolean> { dismiss ->
+                            CompositionLocalProvider(LocalReminderLauncher provides reminders) {
+                                RecurringEditorSheet(
+                                    existingId = ruleId,
+                                    onDone = dismiss,
+                                    onRemind = reminders?.let { launcher -> { rule -> launcher.about(rule) } },
+                                )
+                            }
+                        }
+                    }
+                },
             ) { Text("Edit schedule") }
         }
         return

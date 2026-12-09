@@ -38,9 +38,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -84,25 +85,27 @@ fun ReminderAlertScreen(reminderId: Long) {
     var pickingDate by remember { mutableStateOf(false) }
     var pickedDate by remember { mutableStateOf<LocalDate?>(null) }
 
-    // The notification can launch the app cold, before the list has loaded. A wrapper tells "still loading" from "not there".
-    val loaded by produceState<LoadedReminder?>(null, reminderId) {
-        controller.ensureLoaded()
-        value = LoadedReminder(controller.findById(reminderId))
-    }
+    // The notification can launch the app cold, before the list has loaded. The list is then followed as it changes, so a reminder
+    // dealt with from its notification or the floating card while this is open says so here too.
+    LaunchedEffect(reminderId) { controller.ensureLoaded() }
+    val remindersState by controller.state.collectAsState()
+    // While this screen's own button is at work it keeps showing what it showed: the change it makes is not "handled elsewhere".
+    var held by remember { mutableStateOf<LoadedReminder?>(null) }
+    val live = remindersState.byId(reminderId)
+    val current = if (busy) held?.reminder ?: live else live
     // What it is attached to, read fresh, and the way to open it.
-    val attached = rememberResolvedLink(loaded?.reminder?.link)
+    val attached = rememberResolvedLink(current?.link)
     val openLink = rememberOpenLink()
 
     BackHandler(enabled = busy) {}
 
-    val state = loaded
-    if (state == null) {
+    if (remindersState.loading) {
         AppLoadingState(Modifier.fillMaxSize(), label = "Loading reminder")
         return
     }
     // One finished since the alert was asked for (from its notification, or a card) is as good as gone: "Due now" over a reminder
     // already marked paid said the opposite of what had happened.
-    val reminder = state.reminder?.takeIf { it.status != ReminderStatus.Completed }
+    val reminder = current?.takeIf { it.status != ReminderStatus.Completed }
     if (reminder == null) {
         // Deleted (or completed elsewhere) between the notification firing and this screen opening.
         Scaffold { padding ->
@@ -117,6 +120,23 @@ fun ReminderAlertScreen(reminderId: Long) {
         }
         return
     }
+    // Dealt with elsewhere but not finished: a repeating one marked paid waits for its next time, a snoozed one for its snooze. It
+    // is not due now, and "Mark as paid" here would finish the next one too.
+    if (!busy && reminder.effectiveDueAt.isAfter(LocalDateTime.now().plus(ReminderActions.EARLY_FIRE_TOLERANCE))) {
+        val is24Hour = android.text.format.DateFormat.is24HourFormat(androidx.compose.ui.platform.LocalContext.current)
+        val next = formatDueMoment(reminder.effectiveDueAt, is24Hour)
+        Scaffold { padding ->
+            AppEmptyState(
+                icon = Icons.Rounded.Check,
+                title = "All set for now",
+                message = if (reminder.status == ReminderStatus.Snoozed) "Snoozed until $next." else "Next reminder is set for $next.",
+                actionLabel = "Close",
+                onAction = navigator::back,
+                modifier = Modifier.padding(padding).fillMaxSize(),
+            )
+        }
+        return
+    }
 
     val scheme = MaterialTheme.colorScheme
     val text = MaterialTheme.typography
@@ -124,6 +144,7 @@ fun ReminderAlertScreen(reminderId: Long) {
     val emphasis = if (isOverdue) scheme.error else scheme.primary
 
     fun finish(op: suspend () -> Unit) {
+        held = LoadedReminder(reminder)
         busy = true
         scope.launch {
             try {
@@ -174,7 +195,8 @@ fun ReminderAlertScreen(reminderId: Long) {
                     Spacer(Modifier.height(AppSpacing.md))
                     Text(reminder.title, style = text.displaySmall, modifier = Modifier.semantics { heading() })
                     Spacer(Modifier.height(AppSpacing.xl))
-                    InfoRow(text = formatDueMoment(reminder.dueAt)) {
+                    // The time it is waiting on: where a snooze ran out, that time, not the day it was first due.
+                    InfoRow(text = formatDueMoment(reminder.effectiveDueAt)) {
                         Icon(Icons.Rounded.Schedule, contentDescription = null, tint = scheme.onSurfaceVariant, modifier = Modifier.size(AppIconSizes.md))
                     }
                     if (reminder.repeatRule.repeats) {

@@ -1,6 +1,7 @@
 package com.example.normpix.reminders
 
 import android.app.KeyguardManager
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -14,9 +15,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -24,6 +27,7 @@ import com.example.normpix.BuildConfig
 import com.example.normpix.NormPixApplication
 import com.example.normpix.ui.theme.Appearance
 import com.example.normpix.ui.theme.NormPixTheme
+import java.time.LocalDateTime
 
 /**
  * A due reminder on its own screen, over a locked phone: what a notification's full-screen alert opens, where Android allows one.
@@ -36,6 +40,12 @@ import com.example.normpix.ui.theme.NormPixTheme
  * and the notification is all there is.
  */
 class ReminderAlertActivity : ComponentActivity() {
+    /** The reminder on screen. A second alarm while this is up (`singleTask`) arrives in [onNewIntent] and takes its place. */
+    private var reminderId by mutableLongStateOf(-1L)
+
+    /** A button was pressed and its work is on its way: a second press (a double tap) must not do it again. */
+    private var acted = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (BuildConfig.SECURE_WINDOW) {
@@ -48,23 +58,32 @@ class ReminderAlertActivity : ComponentActivity() {
             finish()
             return
         }
+        reminderId = id
         val container = (application as NormPixApplication).container
         setContent {
             val prefs by container.preferences.state.collectAsState()
-            // Read once the list is loaded (the alarm can start this before anything else in the app has run).
-            val reminder by produceState<Reminder?>(null, id) {
-                container.reminders.ensureLoaded()
-                value = container.reminders.findById(id)
+            // The alarm can start this before anything else in the app has run: the list is loaded first, then followed as it changes,
+            // so a reminder dealt with from its notification or the floating card meanwhile takes this screen away.
+            LaunchedEffect(Unit) { container.reminders.ensureLoaded() }
+            val remindersState by container.reminders.state.collectAsState()
+            val showing = reminderId
+            val shown = remindersState.byId(showing)
+            if (!remindersState.loading) {
+                // Gone, finished, or no longer due (marked paid - a repeating one then waits for its next time - or snoozed ahead):
+                // nothing to alert about, and a blank screen over the lock screen is worse than none.
+                val stillDue = shown != null && shown.status != ReminderStatus.Completed &&
+                    !shown.effectiveDueAt.isAfter(LocalDateTime.now().plus(ReminderActions.EARLY_FIRE_TOLERANCE))
+                if (!stillDue) LaunchedEffect(showing, shown) { finish() }
             }
             NormPixTheme(Appearance(prefs.mode, prefs.colorSource, prefs.accent, wallpaperPalette = prefs.wallpaperPalette)) {
                 Box(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding().padding(16.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    reminder?.takeIf { it.status != ReminderStatus.Completed }?.let { shown ->
+                    shown?.takeIf { it.status != ReminderStatus.Completed }?.let { reminder ->
                         ReminderAlertCard(
-                            reminder = shown,
-                            onAction = { action -> act(id, action) },
+                            reminder = reminder,
+                            onAction = { action -> act(showing, action) },
                             modifier = Modifier.widthIn(max = 480.dp),
                         )
                     }
@@ -73,7 +92,19 @@ class ReminderAlertActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val id = intent.getLongExtra(ReminderNotifications.EXTRA_REMINDER_ID, -1)
+        if (id >= 0) {
+            reminderId = id
+            acted = false
+        }
+    }
+
     private fun act(id: Long, action: ReminderCardAction) {
+        if (acted) return
+        acted = true
         if (action == ReminderCardAction.Open) {
             // Unlock first; the app opens on the reminder once the phone is open.
             val keyguard = getSystemService(KeyguardManager::class.java)
@@ -86,9 +117,14 @@ class ReminderAlertActivity : ComponentActivity() {
                             finish()
                         }
 
-                        override fun onDismissCancelled() = Unit
+                        // The phone stayed locked: the card is still here, and its buttons work again.
+                        override fun onDismissCancelled() {
+                            acted = false
+                        }
 
-                        override fun onDismissError() = Unit
+                        override fun onDismissError() {
+                            acted = false
+                        }
                     },
                 )
                 return
@@ -97,6 +133,12 @@ class ReminderAlertActivity : ComponentActivity() {
         ReminderDelivery.perform(this, id, action)
         finish()
     }
+
+    /** What a button press does, as a finger on the card would press it (tests). */
+    internal fun pressForTest(action: ReminderCardAction) = act(reminderId, action)
+
+    /** The reminder this screen is about (tests). */
+    internal val shownReminderId: Long get() = reminderId
 
     @Suppress("DEPRECATION")
     private fun showOverTheLockScreen() {

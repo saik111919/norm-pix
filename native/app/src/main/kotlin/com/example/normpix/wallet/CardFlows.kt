@@ -171,17 +171,28 @@ class CardFlows(
         }
     }
 
-    /** Asks for the notification permission (Android 13+), or sends the user to the system's notification settings for NormPix. */
+    /**
+     * "Turn on" on a card's expiry notice: switches Allow notifications back on if it was off in Settings, then asks for the
+     * notification permission (Android 13+), or sends the user to the system's notification settings for NormPix when Android is
+     * still the one saying no.
+     */
     fun turnOnExpiryNotifications() {
         scope.launch {
+            val preferences = container.preferences
+            if (!preferences.state.value.notificationsEnabled) preferences.setNotificationsEnabled(true)
             val granted = Build.VERSION.SDK_INT >= 33 && !ReminderNotifications.hasPermission(context) &&
                 permissions.request(Manifest.permission.POST_NOTIFICATIONS)
             if (!granted && !CardExpiryNotifications.enabled(context)) {
-                context.startActivity(
-                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
+                // Leaving NormPix on purpose: the lock must not close behind the person.
+                container.lock.expectExternalActivity()
+                val opened = runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                }.isSuccess
+                if (!opened) container.lock.cancelExternalActivity()
             }
         }
     }

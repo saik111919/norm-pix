@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -192,5 +193,133 @@ class RemindersControllerTest {
         dao.insert(draft(dueAt = now.plusHours(2)).copy(status = ReminderStatus.Completed, completedAt = now))
         controller.rearmAll()
         assertEquals(listOf(pending), scheduler.scheduled)
+    }
+
+    // ---------------------------------------------------------------- a repeating reminder left alone, and what re-arms it
+
+    /** A daily 9:00 reminder that rang on the 3rd and was left alone: what a reboot, an update or the app opening finds. */
+    private fun rangAndLeftAlone(): Long = runBlocking {
+        dao.insert(draft(dueAt = now, rule = RepeatRule(RepeatKind.Daily)).copy(lastFiredAt = now))
+    }
+
+    @Test
+    fun reArmingGivesARepeatingReminderLeftAloneItsNextTime_notSilenceForGood() = runBlocking {
+        val id = rangAndLeftAlone()
+        now = now.plusHours(3)
+        assertTrue(controller.rearmAll().isEmpty(), "the app coming to the front delivers nothing")
+        assertEquals(listOf(id to LocalDateTime.of(2026, 10, 4, 9, 0)), scheduler.followUps, "tomorrow's alarm is set again")
+    }
+
+    @Test
+    fun aTimeMissedWhileThePhoneWasOffIsHandedBack_evenWhenTheTimeBeforeRang() = runBlocking {
+        val id = rangAndLeftAlone()
+        // Off from the evening of the 3rd to the afternoon of the 4th: the 4th's 9:00 never rang.
+        now = LocalDateTime.of(2026, 10, 4, 14, 0)
+        val handedBack = controller.rearmAll(deliverMissed = true)
+        assertEquals(listOf(id), handedBack.map { it.id })
+        controller.alerted(id)
+        assertEquals(listOf(id to LocalDateTime.of(2026, 10, 5, 9, 0)), scheduler.followUps, "and the 5th is armed once it has rung")
+        assertTrue(controller.rearmAll(deliverMissed = true).isEmpty(), "handed back once")
+    }
+
+    @Test
+    fun anAlarmThatCameDueAMomentAgoIsLeftToRing() = runBlocking {
+        // Never rang yet, due five minutes ago: Android may still be holding its alarm back, and one for tomorrow would replace it.
+        val id = dao.insert(draft(dueAt = now, rule = RepeatRule(RepeatKind.Daily)))
+        now = now.plusMinutes(5)
+        controller.rearmAll()
+        assertTrue(scheduler.followUps.isEmpty())
+        // Long past and still not rung: it was lost (a force stop), and tomorrow's is armed.
+        now = now.plusHours(2)
+        controller.rearmAll()
+        assertEquals(listOf(id to LocalDateTime.of(2026, 10, 4, 9, 0)), scheduler.followUps)
+    }
+
+    @Test
+    fun editingAnOverdueRepeatingReminderKeepsItsNextAlarm() = runBlocking {
+        val id = rangAndLeftAlone()
+        controller.load()
+        now = now.plusHours(1)
+        controller.updateReminder(controller.findById(id)!!.copy(title = "Electricity bill (new meter)"))
+        assertTrue(id in scheduler.cancelled, "the edit takes the old alarm down")
+        assertEquals(listOf(id to LocalDateTime.of(2026, 10, 4, 9, 0)), scheduler.followUps, "and tomorrow's is set again")
+    }
+
+    @Test
+    fun aRestoreOrADeleteTakenBackRearmsAnOverdueRepeatingReminder() = runBlocking {
+        val id = rangAndLeftAlone()
+        controller.load()
+        val left = controller.findById(id)!!
+        now = now.plusHours(1)
+
+        controller.replaceAll(listOf(left))
+        assertEquals(listOf(id to LocalDateTime.of(2026, 10, 4, 9, 0)), scheduler.followUps, "restored from a backup")
+
+        scheduler.followUps.clear()
+        controller.deleteReminder(id)
+        controller.addReminder(left) // Undo
+        assertEquals(listOf(id to LocalDateTime.of(2026, 10, 4, 9, 0)), scheduler.followUps, "taken back with Undo")
+    }
+
+    @Test
+    fun reArmingMovesWhatCameDueMeanwhileToOverdue() = runBlocking {
+        controller.load()
+        val before = controller.state.value.tick
+        controller.rearmAll()
+        assertTrue(controller.state.value.tick > before, "lists worked out from 'now' look again")
+    }
+
+    @Test
+    fun anAlarmRingingEarlyCountsForItsOwnTime_andTheNextOneIsTheTimeAfter() = runBlocking {
+        val id = rangAndLeftAlone()
+        controller.load()
+        // The 4th's alarm, ten seconds before 9:00.
+        now = LocalDateTime.of(2026, 10, 4, 8, 59, 50)
+        controller.alerted(id)
+        assertEquals(LocalDateTime.of(2026, 10, 4, 9, 0), controller.findById(id)!!.lastFiredAt, "stamped with the time it was for")
+        assertEquals(
+            listOf(id to LocalDateTime.of(2026, 10, 5, 9, 0)),
+            scheduler.followUps,
+            "the 5th - not the 4th's 9:00 again, ten seconds later",
+        )
+    }
+
+    @Test
+    fun aOneTimeReminderRingingEarlyIsStillAlerted() = runBlocking {
+        val saved = controller.addReminder(draft(dueAt = now.plusSeconds(30)))
+        controller.alerted(saved.id!!)
+        val after = controller.findById(saved.id)!!
+        assertEquals(saved.dueAt, after.lastFiredAt)
+        assertTrue(after.wasAlerted(), "so a restart does not hand it back again")
+    }
+
+    @Test
+    fun actingBeforeTheListLoadedDoesNotListAReminderTwice() = runBlocking {
+        dao.insert(draft(title = "Already there"))
+        val added = controller.addReminder(draft(title = "New"))
+        assertEquals(2, controller.state.value.reminders.size)
+        assertEquals(1, controller.state.value.reminders.count { it.id == added.id })
+    }
+
+    @Test
+    fun remindersDueTogetherAreAllTold_once_andNotBeforeTheClockGetsThere() {
+        val told = java.util.Collections.synchronizedList(mutableListOf<Long>())
+        runBlocking { controller.load() }
+        val listening = scope.launch { controller.onDue.collect { told += it.id!! } }
+        val due = now.plusNanos(300_000_000) // 0.3 s ahead
+        val first = runBlocking { controller.addReminder(draft(title = "Rent", dueAt = due)) }
+        val second = runBlocking { controller.addReminder(draft(title = "Internet", dueAt = due)) }
+
+        // The clock here stands still: however long the timer waits, it is not their time yet, and nothing is told over and over.
+        Thread.sleep(700)
+        assertTrue(told.isEmpty(), "nothing before the clock reaches their time (told: $told)")
+
+        now = due
+        val deadline = System.currentTimeMillis() + 5_000
+        while (told.size < 2 && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        Thread.sleep(200)
+        assertEquals(setOf(first.id!!, second.id!!), told.toSet(), "both, not only one of the two due together")
+        assertEquals(2, told.size, "each once")
+        listening.cancel()
     }
 }

@@ -49,7 +49,12 @@ object CardExpiryNotifications {
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
+    /**
+     * Whether a card's reminder can be shown now: Allow notifications on in Settings, Android's permission and its switches for the
+     * app and for this channel. With any of them off the card's own notice in Wallet and on Home carries it.
+     */
     fun enabled(context: Context): Boolean {
+        if (!AppNotifications.allowed(context)) return false
         if (!ReminderNotifications.hasPermission(context) || !NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
         val channel = context.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL_ID)
         return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
@@ -64,10 +69,11 @@ object CardExpiryNotifications {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    /** Posts the card's reminder; returns whether it was posted - it is not while [enabled] says no. */
     @SuppressLint("MissingPermission")
-    fun post(context: Context, record: CardExpiryRecord, expired: Boolean) {
-        // Turned off in Settings: the card's expiry is still shown in Wallet, it just doesn't alert.
-        if (!AppNotifications.allowed(context)) return
+    fun post(context: Context, record: CardExpiryRecord, expired: Boolean): Boolean {
+        // Turned off in Settings (or by Android): the card's expiry is still shown in Wallet, it just doesn't alert.
+        if (!enabled(context)) return false
         createChannel(context)
         val open = PendingIntent.getActivity(
             context,
@@ -102,6 +108,7 @@ object CardExpiryNotifications {
             .addAction(0, "Mark as done", done)
             .build()
         NotificationManagerCompat.from(context).notify(record.cardId, NOTIFICATION_ID, notification)
+        return true
     }
 
     fun cancelPosted(context: Context, cardId: String) {
@@ -125,11 +132,8 @@ class AlarmExpiryScheduler(private val context: Context) : ExpiryScheduler {
 class SystemExpiryNotifier(private val context: Context) : ExpiryNotifier {
     override fun areEnabled(): Boolean = CardExpiryNotifications.enabled(context)
 
-    override fun show(record: CardExpiryRecord, expired: Boolean): Boolean {
-        if (!areEnabled()) return false
-        CardExpiryNotifications.post(context, record, expired)
-        return true
-    }
+    /** Shown only when it really was posted, so a card is not counted as reminded (Reminder active) while nothing alerted. */
+    override fun show(record: CardExpiryRecord, expired: Boolean): Boolean = CardExpiryNotifications.post(context, record, expired)
 
     override fun cancel(cardId: String) = CardExpiryNotifications.cancelPosted(context, cardId)
 }

@@ -105,4 +105,60 @@ class ClockAlarmsTest {
         }
         assertTrue(ClockAlarms.canBeAlarm(reminder(LocalDateTime.of(2026, 11, 6, 9, 0)), now))
     }
+
+    // ---------------------------------------------------------------- weekly with no days, ended repeats, the last time
+
+    private fun days(intent: android.content.Intent): List<Int>? = intent.getIntegerArrayListExtra(AlarmClock.EXTRA_DAYS)?.toList()
+
+    @Test
+    fun aWeeklyReminderWithNoDaysSetIsAnAlarmOnTheDayItIsDue() {
+        // Friday 20 Nov 2026: a weekly reminder with no days repeats on its own weekday, and its alarm must too (it had none).
+        val friday = LocalDateTime.of(2026, 11, 20, 9, 0)
+        for (weekdays in listOf(null, emptySet<Int>())) {
+            val intent = assertNotNull(ClockAlarms.intentFor(reminder(friday, RepeatRule(RepeatKind.Weekly, weekdays = weekdays)), now))
+            assertEquals(listOf(Calendar.FRIDAY), days(intent), "weekdays = $weekdays")
+        }
+    }
+
+    @Test
+    fun aRepeatThatHasEndedIsNoAlarm() {
+        val ended = reminder(LocalDateTime.of(2026, 10, 30, 9, 0), RepeatRule(RepeatKind.Daily, endDate = java.time.LocalDate.of(2026, 11, 1)))
+        assertNull(ClockAlarms.intentFor(ended, now), "an every-day alarm would ring on for a reminder that stopped on 1 Nov")
+        assertFalse(ClockAlarms.canBeAlarm(ended, now))
+    }
+
+    @Test
+    fun aRepeatOnItsLastTimeIsAOneTimeAlarm_withinADay() {
+        val lastDay = java.time.LocalDate.of(2026, 11, 6)
+        for (rule in listOf(RepeatRule(RepeatKind.Daily, endDate = lastDay), RepeatRule(RepeatKind.Monthly, dayOfMonth = 6, endDate = lastDay))) {
+            val intent = assertNotNull(ClockAlarms.intentFor(reminder(LocalDateTime.of(2026, 11, 6, 7, 30), rule), now), rule.label)
+            assertNull(days(intent), "${rule.label}: no days, or the Clock app would ring after the reminder ended")
+            assertEquals(7, intent.getIntExtra(AlarmClock.EXTRA_HOUR, -1))
+            assertEquals(30, intent.getIntExtra(AlarmClock.EXTRA_MINUTES, -1))
+        }
+    }
+
+    @Test
+    fun aLastTimeSnoozedIsAnAlarmForTheSnooze() {
+        val snoozed = reminder(
+            LocalDateTime.of(2026, 11, 5, 9, 0),
+            RepeatRule(RepeatKind.Daily, endDate = java.time.LocalDate.of(2026, 11, 5)),
+            status = ReminderStatus.Snoozed,
+            snoozedUntil = LocalDateTime.of(2026, 11, 5, 22, 15),
+        )
+        val intent = assertNotNull(ClockAlarms.intentFor(snoozed, now))
+        assertNull(days(intent))
+        assertEquals(22, intent.getIntExtra(AlarmClock.EXTRA_HOUR, -1))
+        assertEquals(15, intent.getIntExtra(AlarmClock.EXTRA_MINUTES, -1))
+    }
+
+    @Test
+    fun aLastTimeMoreThanADayAwayIsNoAlarm() {
+        // Weekly on Fridays, ending on Friday 20 Nov: it used to be an every-Friday alarm, ringing on for ever.
+        val lastFriday = reminder(
+            LocalDateTime.of(2026, 11, 20, 9, 0),
+            RepeatRule(RepeatKind.Weekly, weekdays = setOf(5), endDate = java.time.LocalDate.of(2026, 11, 20)),
+        )
+        assertNull(ClockAlarms.intentFor(lastFriday, now))
+    }
 }

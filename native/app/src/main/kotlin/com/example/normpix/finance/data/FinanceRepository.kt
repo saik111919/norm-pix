@@ -1879,6 +1879,12 @@ class FinanceRepository(
 
     suspend fun recurringRules(): List<RecurringRule> = io { readRules() }
 
+    /** The repeating payment [id] as it is stored now, or null when there is none. */
+    suspend fun recurringRule(id: Long): RecurringRule? = io {
+        query(FinanceDatabase.RECURRING_RULES, null, "id = ?", arrayOf(id.toString()), null, null, null)
+            .use { if (it.moveToFirst()) FinanceRows.toRecurring(it) else null }
+    }
+
     private fun SupportSQLiteDatabase.readRules(): List<RecurringRule> = query(
         FinanceDatabase.RECURRING_RULES,
         null,

@@ -68,9 +68,18 @@ object ReminderNotifications {
         Build.VERSION.SDK_INT < 33 ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    /** Whether a reminder can be posted right now: the user's switch, Android's permission and Android's per-app switch. */
+    /**
+     * Whether a reminder can be posted right now: the user's switch, Android's permission, Android's per-app switch, and the
+     * Reminders channel not turned off in Android's settings (a channel that is not made yet is made on the way).
+     */
     fun canPost(context: Context): Boolean =
-        AppNotifications.allowed(context) && hasPermission(context) && NotificationManagerCompat.from(context).areNotificationsEnabled()
+        AppNotifications.allowed(context) && hasPermission(context) && NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+            channelOn(context)
+
+    private fun channelOn(context: Context): Boolean {
+        val channel = context.getSystemService(NotificationManager::class.java)?.getNotificationChannel(CHANNEL_ID) ?: return true
+        return channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
 
     private fun uri(id: Long, what: String): Uri = "normpix://reminder/$id/$what".toUri()
 
@@ -152,11 +161,21 @@ object ReminderNotifications {
     }
 }
 
-/** Schedules each reminder as a wake-up alarm for its effective due time. */
+/**
+ * Schedules each reminder as a wake-up alarm for its effective due time.
+ *
+ * A reminder's time is a time of day where the phone is ("9:00"), so the zone is read as each alarm is set, never kept from when
+ * the app started: after a change of time zone (the boot receiver re-arms every alarm then) 9:00 is 9:00 in the new zone, compared
+ * against the clock of the new zone - not an alarm hours early or late.
+ */
 class AlarmReminderScheduler(
     private val context: Context,
-    private val zone: ZoneId = ZoneId.systemDefault(),
+    private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
+    private val clock: () -> LocalDateTime = LocalDateTime::now,
 ) : ReminderScheduler {
+    /** Always in [zone], whatever the phone's zone becomes (tests). */
+    constructor(context: Context, zone: ZoneId) : this(context, zoneProvider = { zone })
+
     private val alarms get() = context.getSystemService(AlarmManager::class.java)
 
     /** Whether alarms can fire at the exact minute (a user-granted special permission on Android 12+). */
@@ -165,18 +184,18 @@ class AlarmReminderScheduler(
     override suspend fun schedule(reminder: Reminder) {
         val id = reminder.id ?: return
         val due = reminder.effectiveDueAt
-        if (due.isBefore(LocalDateTime.now())) return
+        if (!due.isAfter(clock())) return
         set(id, due)
     }
 
     override suspend fun scheduleAt(reminder: Reminder, at: LocalDateTime) {
         val id = reminder.id ?: return
-        if (at.isBefore(LocalDateTime.now())) return
+        if (!at.isAfter(clock())) return
         set(id, at)
     }
 
     private fun set(id: Long, at: LocalDateTime) {
-        val millis = at.atZone(zone).toInstant().toEpochMilli()
+        val millis = at.atZone(zoneProvider()).toInstant().toEpochMilli()
         val intent = ReminderNotifications.alarmIntent(context, id)
         // Without the exact-alarm opt-in the alarm still fires, just within a window rather than on the minute. A phone that
         // refuses even that (a security exception when the permission was taken away mid-way) falls back to the inexact one.
@@ -234,9 +253,12 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             val controller = context.reminders()
             controller.ensureLoaded()
             val reminder = controller.findById(id) ?: return@work
-            if (reminder.status == ReminderStatus.Completed) return@work
-            // A snooze that was moved on while this alarm was already on its way: its own alarm will deliver it.
-            if (reminder.effectiveDueAt.isAfter(LocalDateTime.now().plusMinutes(1))) return@work
+            // The time this alarm is for (Android may ring it a little early): none when the reminder is finished, or was snoozed
+            // or moved on while this alarm was already on its way - its own alarm will deliver it.
+            val now = LocalDateTime.now()
+            val due = ReminderActions.latestDueAt(reminder, now.plus(ReminderActions.EARLY_FIRE_TOLERANCE)) ?: return@work
+            // Already alerted for that time (the same alarm twice, or the boot receiver got there first): once is enough.
+            if (reminder.lastFiredAt?.let { !it.isBefore(due) } == true) return@work
             ReminderDelivery.deliver(context, reminder)
             controller.alerted(id)
         }
@@ -253,8 +275,8 @@ class ReminderActionReceiver : BroadcastReceiver() {
             val controller = context.reminders()
             controller.ensureLoaded()
             ReminderNotifications.cancelPosted(context, id)
-            // A floating card for the same reminder is no longer needed.
-            ReminderOverlay.dismiss()
+            // A floating card for the same reminder is no longer needed; a card for another reminder stays.
+            ReminderOverlay.dismiss(id)
             // A reminder deleted since the notification was posted has nothing to finish; that must not take the app down.
             runCatching {
                 when (action) {

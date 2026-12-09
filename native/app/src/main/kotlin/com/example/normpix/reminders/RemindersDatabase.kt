@@ -98,16 +98,25 @@ class RemindersDatabase(context: Context, name: String? = DB_NAME, engine: Datab
     }
 }
 
-/** Data-access object for [Reminder] rows. All work runs on one dedicated thread. */
+/**
+ * Data-access object for [Reminder] rows. All work runs on one dedicated thread.
+ *
+ * Times are stored as instants, read and written in the phone's zone as it is at that moment ([zoneProvider]), the way a newly
+ * started app would read them - not in the zone it happened to start in, which a change of time zone would leave behind.
+ */
 class ReminderDao(
     private val database: RemindersDatabase,
-    private val zone: ZoneId = ZoneId.systemDefault(),
+    private val zoneProvider: () -> ZoneId = ZoneId::systemDefault,
     /** Where the database work runs: the one dedicated thread, unless a test runs it in place. The sample set uses the same. */
     internal val dispatcher: CoroutineDispatcher = defaultDispatcher,
 ) {
-    private fun LocalDateTime.millis(): Long = atZone(zone).toInstant().toEpochMilli()
+    /** Always in [zone], whatever the phone's zone becomes (tests). */
+    constructor(database: RemindersDatabase, zone: ZoneId, dispatcher: CoroutineDispatcher = defaultDispatcher) :
+        this(database, zoneProvider = { zone }, dispatcher = dispatcher)
 
-    private fun Long.moment(): LocalDateTime = java.time.Instant.ofEpochMilli(this).atZone(zone).toLocalDateTime()
+    private fun LocalDateTime.millis(): Long = atZone(zoneProvider()).toInstant().toEpochMilli()
+
+    private fun Long.moment(): LocalDateTime = java.time.Instant.ofEpochMilli(this).atZone(zoneProvider()).toLocalDateTime()
 
     private suspend fun <T> io(block: SupportSQLiteDatabase.() -> T): T = withContext(dispatcher) { database.writableDatabase.block() }
 

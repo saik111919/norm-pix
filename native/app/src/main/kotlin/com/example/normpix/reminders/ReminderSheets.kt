@@ -272,6 +272,36 @@ private fun dateLabel(d: LocalDateTime): String {
 }
 
 /**
+ * The reminder the edit form saves, with the state it keeps from [existing] (the reminder as it was; null for a new one). A new date
+ * or time is a new time to wait for: a snooze, a finish or an alert that belonged to the old time does not carry over, so a finished
+ * or snoozed reminder moved to tomorrow is active and rings tomorrow. With the time unchanged (only its words edited) it stays as it
+ * was - snoozed, finished or already rung.
+ */
+internal fun Reminder.withStateFrom(existing: Reminder?): Reminder =
+    if (existing != null && dueAt == existing.dueAt) {
+        copy(
+            status = existing.status,
+            snoozedUntil = existing.snoozedUntil,
+            completedAt = existing.completedAt,
+            lastFiredAt = existing.lastFiredAt,
+        )
+    } else {
+        copy(status = ReminderStatus.Active, snoozedUntil = null, completedAt = null, lastFiredAt = null)
+    }
+
+/**
+ * This rhythm after the reminder's date moves [from] one day [to] another. A repeat that was simply "the day it falls on" - monthly
+ * on that date, every N months on it, weekly on that one weekday, as the Repeat choices make it - moves with the date, so "Monthly
+ * on day 5" moved to the 12th is on the 12th, not still on the 5th. Days picked on purpose (two weekdays, a day of the month that is
+ * not the reminder's own) stay as they were.
+ */
+internal fun RepeatRule.followingTheDay(from: LocalDate, to: LocalDate): RepeatRule = when (kind) {
+    RepeatKind.Monthly, RepeatKind.Months -> if (dayOfMonth == from.dayOfMonth) copy(dayOfMonth = to.dayOfMonth) else this
+    RepeatKind.Weekly -> if (weekdays == setOf(from.dayOfWeek.value)) copy(weekdays = setOf(to.dayOfWeek.value)) else this
+    else -> this
+}
+
+/**
  * The add/edit reminder form, laid out like the transaction editor (see `EditorSheet`). Calls
  * [onDone] with the created / edited [Reminder], or null if the user closes it. The caller owns
  * persistence.
@@ -351,14 +381,10 @@ fun AddReminderSheet(
                 customCategoryLabel = if (category == ReminderCategory.Custom) customLabel.trim() else null,
                 dueAt = dueAt,
                 repeatRule = repeat.ending(ends, dueAt),
-                status = existing?.status ?: ReminderStatus.Active,
-                snoozedUntil = existing?.snoozedUntil,
                 link = linked,
                 createdAt = existing?.createdAt ?: now,
                 updatedAt = now,
-                completedAt = existing?.completedAt,
-                lastFiredAt = existing?.lastFiredAt,
-            ),
+            ).withStateFrom(existing),
         )
     }
 
@@ -489,6 +515,7 @@ fun AddReminderSheet(
             initial = dueAt.toLocalDate(),
             onPicked = { date ->
                 pickingDate = false
+                repeat = repeat.followingTheDay(from = dueAt.toLocalDate(), to = date)
                 dueAt = LocalDateTime.of(date, dueAt.toLocalTime())
                 // An end can't come before the first reminder.
                 ends = ends.notBefore(date)

@@ -56,16 +56,29 @@ class CardExpiryTracker(
     private val store: CardExpiryStore,
     private val scheduler: ExpiryScheduler,
     private val notifier: ExpiryNotifier,
-    private val clock: Clock = Clock.systemDefaultZone(),
+    /**
+     * The clock, read each time it is needed: the phone's own, in the zone it is in now - after a change of time zone (the boot
+     * receiver re-arms then) 9:00 is 9:00 where the phone is, not where the app started.
+     */
+    private val clockProvider: () -> Clock = Clock::systemDefaultZone,
     private val reminderTime: LocalTime = CardExpiryRecord.REMINDER_TIME,
 ) {
+    /** On [clock] for good, whatever the phone's zone becomes (tests). */
+    constructor(
+        store: CardExpiryStore,
+        scheduler: ExpiryScheduler,
+        notifier: ExpiryNotifier,
+        clock: Clock,
+        reminderTime: LocalTime = CardExpiryRecord.REMINDER_TIME,
+    ) : this(store, scheduler, notifier, clockProvider = { clock }, reminderTime = reminderTime)
+
     private val _states = MutableStateFlow<Map<String, CardExpiryState>>(emptyMap())
 
     /** The state of every tracked card, by card id. Cards that aren't tracked have none. */
     val states: StateFlow<Map<String, CardExpiryState>> = _states.asStateFlow()
 
-    private val now: ZonedDateTime get() = ZonedDateTime.now(clock)
-    private val today: LocalDate get() = LocalDate.now(clock)
+    private val now: ZonedDateTime get() = ZonedDateTime.now(clockProvider())
+    private val today: LocalDate get() = LocalDate.now(clockProvider())
 
     /** Whether reminders can actually be shown right now. */
     fun notificationsEnabled(): Boolean = notifier.areEnabled()
@@ -130,7 +143,7 @@ class CardExpiryTracker(
         val phase = record.phaseOn(today)
         if (phase == CardExpiryPhase.ExpiringSoon || phase == CardExpiryPhase.ReminderActive) {
             if (notifier.show(record, expired = record.hasExpiredOn(today))) {
-                store.put(record.copy(remindedAt = clock.millis()))
+                store.put(record.copy(remindedAt = clockProvider().millis()))
             }
         }
         schedule(store.all()[cardId] ?: return)
