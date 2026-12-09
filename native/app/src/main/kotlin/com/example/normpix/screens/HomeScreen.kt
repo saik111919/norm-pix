@@ -101,6 +101,7 @@ import com.example.normpix.navigation.PlanSection
 import com.example.normpix.reminders.LocalReminders
 import com.example.normpix.settings.TopSpendingLayout
 import com.example.normpix.reminders.Reminder
+import com.example.normpix.reminders.ReminderLinkKind
 import com.example.normpix.reminders.icon
 import com.example.normpix.reminders.reminderDueText
 import com.example.normpix.reminders.rememberReminderFlows
@@ -123,6 +124,7 @@ import com.example.normpix.wallet.CardStack
 import com.example.normpix.wallet.CardsState
 import com.example.normpix.wallet.StoredCard
 import com.example.normpix.wallet.rememberCardFlows
+import java.time.LocalDate
 import java.time.LocalDateTime
 import kotlinx.coroutines.launch
 
@@ -541,6 +543,30 @@ internal fun TopSpendingStack(spends: List<CategorySpend>, onSeeAll: () -> Unit)
     }
 }
 
+/**
+ * What "Next 7 days" lists once a repeating payment's own reminder is folded into the payment's row: every payment is given one,
+ * due on the payment's day, and two rows for one bill took two of the five places. [reminded] are the payment days (rule id, day)
+ * with their reminder on that day; [reminders] are the ones that keep a row of their own - not about a payment, or moved to
+ * another day. The Bills calendar folds them the same way.
+ */
+internal class ComingUpRows(val reminded: Set<Pair<Long, LocalDate>>, val reminders: List<Reminder>)
+
+internal fun comingUpRows(recurring: List<Pair<LocalDateTime, RecurringRule>>, reminders: List<Reminder>): ComingUpRows {
+    val paymentDays = recurring.mapNotNull { (date, rule) -> rule.id?.let { it to date.toLocalDate() } }.toSet()
+    val reminded = HashSet<Pair<Long, LocalDate>>()
+    val own = reminders.filter { reminder ->
+        val ruleId = reminder.link?.takeIf { it.kind == ReminderLinkKind.Recurring }?.id?.toLongOrNull()
+        val day = ruleId?.let { it to reminder.effectiveDueAt.toLocalDate() }
+        if (day != null && day in paymentDays) {
+            reminded += day
+            false
+        } else {
+            true
+        }
+    }
+    return ComingUpRows(reminded, own)
+}
+
 /** Recurring payments and reminders in the next 7 days. */
 @Composable
 private fun ComingUp(recurring: List<Pair<LocalDateTime, RecurringRule>>, onSeeAll: (PlanSection) -> Unit) {
@@ -549,16 +575,18 @@ private fun ComingUp(recurring: List<Pair<LocalDateTime, RecurringRule>>, onSeeA
     val flows = rememberReminderFlows()
     val remindersState by LocalReminders.current.state.collectAsState()
     val horizon = LocalDateTime.now().plusDays(COMING_UP_DAYS)
-    val reminders = remindersState.upcoming().filter { !it.effectiveDueAt.isAfter(horizon) }
+    val rows = comingUpRows(recurring, remindersState.upcoming().filter { !it.effectiveDueAt.isAfter(horizon) })
+    val reminders = rows.reminders
 
     val items: List<Pair<LocalDateTime, @Composable () -> Unit>> = buildList<Pair<LocalDateTime, @Composable () -> Unit>> {
         for ((date, rule) in recurring) {
+            val withReminder = rule.id?.let { (it to date.toLocalDate()) in rows.reminded } == true
             add(
                 date to {
                     val category = finance.category(rule.categoryId)
                     ListRow(
                         headline = rule.payee ?: category?.name ?: rule.type.label,
-                        supporting = "${dayHeading(date)} · Recurring",
+                        supporting = "${dayHeading(date)} · Recurring${if (withReminder) " · With reminder" else ""}",
                         leading = { if (rule.type == TransactionType.Transfer) TransferAvatar() else CategoryAvatar(category, payee = rule.payee) },
                         trailing = {
                             TransactionAmount(rule.type, rule.amount, finance.money, style = MaterialTheme.typography.titleSmall)

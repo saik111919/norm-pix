@@ -185,7 +185,8 @@ fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boo
         if (cardsOn) (cardsState as? CardsState.Ready)?.let { container.expiry.sync(it.cards) }
     }
     val expiryStates by container.expiry.states.collectAsState()
-    var notificationsOn by remember { mutableStateOf(container.expiry.notificationsEnabled()) }
+    // Read again when Allow notifications is switched (here or in Settings), as well as on coming back from Android's settings.
+    var notificationsOn by remember(prefs.notificationsEnabled) { mutableStateOf(container.expiry.notificationsEnabled()) }
     LifecycleResumeEffect(container.expiry) {
         notificationsOn = container.expiry.notificationsEnabled() // may have been changed in system settings
         onPauseOrDispose {}

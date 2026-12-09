@@ -61,29 +61,55 @@ object ReminderOverlay {
     private val main = Handler(Looper.getMainLooper())
     private var current: Shown? = null
 
+    /** A card on its way out (its exit still playing): taken off at once if another card goes up meanwhile. */
+    private var removing: Shown? = null
+
     /** The card for [reminder], replacing one already up. Safe to call from any thread. */
     fun show(context: Context, reminder: Reminder, onAction: (ReminderCardAction) -> Unit) {
         val app = context.applicationContext
         main.post { showNow(app, reminder, onAction) }
     }
 
-    /** Takes the card down (if it is up). Safe to call from any thread. */
-    fun dismiss() {
-        main.post { dismissNow(animate = true) }
+    /**
+     * Takes the card down (if it is up). With a [reminderId], only the card for that reminder: dealing with one reminder's
+     * notification must not take away another reminder's card. Safe to call from any thread.
+     */
+    fun dismiss(reminderId: Long? = null) {
+        main.post { if (reminderId == null || current?.reminderId == reminderId) dismissNow(animate = true) }
     }
 
     /** Whether a card is up. Main thread. */
     val isShowing: Boolean get() = current != null
 
-    private class Shown(val view: ComposeView, val owner: OverlayOwner, val windows: WindowManager) {
+    private class Shown(
+        val view: ComposeView,
+        val owner: OverlayOwner,
+        val windows: WindowManager,
+        val reminderId: Long?,
+        val onAction: (ReminderCardAction) -> Unit,
+    ) {
         var visible by mutableStateOf(true)
         var removal: Runnable? = null
         var timeout: Runnable? = null
+
+        /** A button was pressed: the card is going, and a second press (a double tap) must not do it twice. */
+        var handled: Boolean = false
+
+        fun remove() {
+            runCatching { windows.removeViewImmediate(view) }
+            owner.destroy()
+        }
     }
 
     private fun showNow(app: Context, reminder: Reminder, onAction: (ReminderCardAction) -> Unit) {
         if (!ReminderAccess.canDrawOverlays(app)) return
         dismissNow(animate = false)
+        // The last card's exit may still be playing: it goes now, so two cards are never on screen together.
+        removing?.let { leaving ->
+            leaving.removal?.let(main::removeCallbacks)
+            leaving.remove()
+        }
+        removing = null
         val windows = app.getSystemService(WindowManager::class.java) ?: return
         val container = (app as? NormPixApplication)?.container
         val owner = OverlayOwner()
@@ -115,10 +141,7 @@ object ReminderOverlay {
                             reminder = reminder,
                             // The phone is unlocked and in use: the note shows, and the card grows to hold it.
                             showNotes = true,
-                            onAction = { action ->
-                                dismissNow(animate = true)
-                                onAction(action)
-                            },
+                            onAction = { action -> press(shown, action) },
                             // A swipe up puts it away: the drag state only reads the direction, the card does not follow the finger.
                             modifier = Modifier.draggable(
                                 orientation = Orientation.Vertical,
@@ -136,7 +159,7 @@ object ReminderOverlay {
                 }
             }
         }
-        shown = Shown(view, owner, windows)
+        shown = Shown(view, owner, windows, reminder.id, onAction)
         val metrics = windows.windowMetrics(app)
         val density = app.resources.displayMetrics.density
         val margin = (MARGIN_DP * density).roundToInt()
@@ -172,17 +195,35 @@ object ReminderOverlay {
     private fun dismissNow(animate: Boolean) {
         val shown = current ?: return
         current = null
+        shown.handled = true
         shown.timeout?.let(main::removeCallbacks)
-        fun remove() {
-            runCatching { shown.windows.removeViewImmediate(shown.view) }
-            shown.owner.destroy()
-        }
         if (animate) {
             shown.visible = false
-            shown.removal = Runnable(::remove).also { main.postDelayed(it, EXIT_MS) }
+            removing = shown
+            shown.removal = Runnable {
+                shown.remove()
+                if (removing === shown) removing = null
+            }.also { main.postDelayed(it, EXIT_MS) }
         } else {
-            remove()
+            shown.remove()
         }
+    }
+
+    /**
+     * A button on [shown] was pressed. The buttons stay on screen while the card slides away, so only the first press counts - a
+     * double tap on Mark as paid would otherwise move a repeating reminder on twice - and none once the card is going (a swipe, the
+     * time running out).
+     */
+    private fun press(shown: Shown, action: ReminderCardAction) {
+        if (shown.handled) return
+        shown.handled = true
+        if (current === shown) dismissNow(animate = true)
+        shown.onAction(action)
+    }
+
+    /** Presses [action] on the card that is up, as a finger on its button would (tests). Main thread. */
+    internal fun pressForTest(action: ReminderCardAction) {
+        current?.let { press(it, action) }
     }
 
     private const val MARGIN_DP = 12f

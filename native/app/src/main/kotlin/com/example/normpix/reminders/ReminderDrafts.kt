@@ -49,17 +49,20 @@ object ReminderDrafts {
         return Reminder(
             title = name,
             notes = summary,
-            category = when (rule.type) {
-                TransactionType.Expense -> ReminderCategory.Payments
-                TransactionType.Income -> ReminderCategory.Income
-                TransactionType.Transfer -> ReminderCategory.Accounts
-            },
+            category = categoryFor(rule.type),
             dueAt = dueAt,
             repeatRule = reminderRepeatFor(rule).endingWithPayment(rule, dueAt),
             link = rule.id?.let(ReminderLink::recurring),
             createdAt = now,
             updatedAt = now,
         )
+    }
+
+    /** The category a repeating payment of [type]'s reminder starts in: a payment to make, money coming in, or a move between accounts. */
+    fun categoryFor(type: TransactionType): ReminderCategory = when (type) {
+        TransactionType.Expense -> ReminderCategory.Payments
+        TransactionType.Income -> ReminderCategory.Income
+        TransactionType.Transfer -> ReminderCategory.Accounts
     }
 
     /**
@@ -109,6 +112,16 @@ object ReminderDrafts {
      */
     fun reminderRepeatFor(rule: RecurringRule): RepeatRule {
         val anchor = rule.nextDate
+        // A payment on the 31st (or the 30th, or 29 February) falls on the last day of a shorter month: its next date then says the
+        // 28th, but the payment is on the 31st again the month after (it keeps to its first day). The reminder keeps that day too,
+        // or it would stay on the 28th for good, apart from the payment.
+        val dayOfMonth = if (
+            anchor.dayOfMonth == anchor.toLocalDate().lengthOfMonth() && rule.startDate.dayOfMonth > anchor.dayOfMonth
+        ) {
+            rule.startDate.dayOfMonth
+        } else {
+            anchor.dayOfMonth
+        }
         return when (rule.frequency) {
             RecurrenceFrequency.Daily -> if (rule.interval == 1) RepeatRule(RepeatKind.Daily) else RepeatRule(RepeatKind.Custom, intervalDays = rule.interval)
             RecurrenceFrequency.Weekly -> if (rule.interval == 1) {
@@ -117,12 +130,12 @@ object ReminderDrafts {
                 RepeatRule(RepeatKind.Custom, intervalDays = rule.interval * 7)
             }
             RecurrenceFrequency.Monthly -> if (rule.interval == 1) {
-                RepeatRule(RepeatKind.Monthly, dayOfMonth = anchor.dayOfMonth)
+                RepeatRule(RepeatKind.Monthly, dayOfMonth = dayOfMonth)
             } else {
-                RepeatRule(RepeatKind.Months, dayOfMonth = anchor.dayOfMonth, intervalMonths = rule.interval)
+                RepeatRule(RepeatKind.Months, dayOfMonth = dayOfMonth, intervalMonths = rule.interval)
             }
             // A yearly payment (an insurance premium) is a reminder every 12 months, not one that is never repeated.
-            RecurrenceFrequency.Yearly -> RepeatRule(RepeatKind.Months, dayOfMonth = anchor.dayOfMonth, intervalMonths = 12 * rule.interval)
+            RecurrenceFrequency.Yearly -> RepeatRule(RepeatKind.Months, dayOfMonth = dayOfMonth, intervalMonths = 12 * rule.interval)
         }
     }
 }

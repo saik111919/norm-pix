@@ -576,7 +576,12 @@ path, never NormPix's own providers - judged by the authority **after the last `
   screen, only the title and due time) **only when the phone is locked or its screen is off** (a full-screen intent on a notification
   that arrives on a lit phone made the heads-up stick on screen and cover the floating card - found on the emulator) and the user's
   switch is on and `ReminderAccess.canUseFullScreen` - on Android 14+ that permission is not granted for you, so it is optional and the
-  notification is the fallback); (2) **the floating card on top** (`ReminderOverlay`, a `TYPE_APPLICATION_OVERLAY` window with `ReminderAlertCard`: Mark
+  notification is the fallback; it follows the live reminder - a second alarm while it is up takes its place (`onNewIntent`), one dealt
+  with elsewhere closes it, a double tap acts once - and the in-app `ReminderAlertScreen` says **"All set for now"** with the next or
+  snoozed-until time instead of a stale "Due now"; the notification's Open is taken down when the app opens); (2) **the floating card on top,
+  only once the notification was actually posted** (the card is never instead of it; `canPost` also needs the Reminders channel on) - acting on
+  one reminder's notification puts away only that reminder's card (`ReminderOverlay.dismiss(id)`), a double tap acts once, and a new card
+  removes one still leaving (`ReminderOverlay`, a `TYPE_APPLICATION_OVERLAY` window with `ReminderAlertCard`: Mark
   as paid, then **Snooze | Dismiss | Open app as one `ConnectedButtonGroup`** (owner, 2026-11-05: "make these a Material button group";
   52 dp, round at the ends, squared where they meet; Snooze opens 15 min / 1 hour / Tomorrow 9:00 as the same kind of group); **the reminder's
   notes show on the floating card** (`showNotes`, up to 5 lines, and the card grows to hold them - the window wraps its content) but never on the
@@ -609,20 +614,28 @@ path, never NormPix's own providers - judged by the authority **after the last `
 - **Add to Clock alarms** (owner, 2026-11-05: "connect these to the system alarm app if possible"): a reminder's actions sheet (long press) has
   "Add to Clock alarms", which opens the Clock app's own alarm form (`AlarmClock.ACTION_SET_ALARM`, `EXTRA_SKIP_UI` false so the person sees and
   saves it; `ClockAlarms.intentFor`). A clock alarm only knows a time of day and weekdays, so it is offered only for a reminder that falls within
-  the next 24 h or repeats daily / on weekdays / on days of the week - not for a monthly bill or one three days off. Needs the normal
+  the next 24 h or repeats daily / on weekdays / on days of the week - not for a monthly bill or one three days off (a weekly one with no
+  days set rings on its due weekday; a repeat that has ended is no alarm, and one on its last time is a one-time alarm, offered within 24 h,
+  since a clock alarm that repeats never ends). Needs the normal
   permission `com.android.alarm.permission.SET_ALARM` and a `<queries>` entry for `SET_ALARM`. NormPix keeps nothing about the alarm; making
   every reminder a status-bar "next alarm" with `AlarmManager.setAlarmClock` was not done (it would show a NormPix reminder in place of the
   person's morning alarm on the lock screen) - a question for the owner if they want it.
 - **A repeating payment and its reminder are one thing** (owner, 2026-11-05: "in Planning we have recurrence, we need to connect them to
   reminders - they are always inter-linked"; `reminders/RecurringReminders.kt`, a pure rule, applied by `ReminderFlows.follow/forget`, reached
   from the finance screens through `ReminderLauncher`): a new payment gets its reminder at once (due its next day at 9:00, repeating as it does;
-  Undo in the snackbar); **editing** the payment edits it - title and notes only where they are still what NormPix wrote, and the day and repeat
-  only when the payment's schedule (frequency, interval, start, end) changed, at the hour the reminder already rang at; a **paused or ended**
+  Undo in the snackbar; made from the payment **as stored after its payments already due were recorded** - `saveRecurringRule` / `startLoanEmis`
+  hand that back - so one whose first is today is reminded next time, and a single payment made today gets none); **editing** the payment edits
+  it - title and notes only where they are still what NormPix wrote, the category with the payment's type (`ReminderDrafts.categoryFor`:
+  Payments / Income / Accounts) unless the person chose another, and the day and repeat when the payment's schedule (frequency, interval,
+  start, end) **or its next day** (a skip) changed, at the hour the reminder already rang at. A payment on the 31st (or 29 February) whose next
+  date is a shorter month's last day keeps its reminder on the 31st (`reminderRepeatFor` reads the start day). Home's **"Next 7 days"** shows a
+  payment and its own reminder on the same day as one row, "... · Recurring · With reminder" (`comingUpRows`). A **paused or ended**
   payment has none (it is removed, and comes back when the payment resumes); a **deleted** payment takes its reminders once the Undo is let go
   (`offerUndo(onSettled)`), so no reminder is left saying "this repeating payment no longer exists". A reminder the person deleted from a
   payment that is still going is **not** brought back. **A sheet cannot see `LocalReminderLauncher`**: sheets are drawn by `OverlayHost`, which stands
   above where `NormPixRoot` provides it, so the editors read `null` there and the old "a new repeating payment gets a reminder at once" never ran
-  from the form (found 2026-11-05 by `RecurringReminderLinkTest`); `FinanceActions.WithReminders` now provides it around each editor sheet it opens.
+  from the form (found 2026-11-05 by `RecurringReminderLinkTest`); `FinanceActions.WithReminders` now provides it around each editor sheet it opens,
+  and `RepeatField`'s "Edit schedule" sheet hands it on too (2026-12-09, `RepeatFieldScheduleSheetTest`).
   Any new sheet that needs a local provided below the overlay host must be given it the same way. Plans > Recurring rows show a bell (`LedgerRow(reminder)`, from `remindedRules`). Not
   built, and a question for the owner: reminding *before* the day ("nearing the day to pay") - a reminder rings on the payment's own day at 9:00.
 - **Reliability rules** (audited 2026-11-04): an alarm carries the reminder's id; `alerted()` stamps `lastFiredAt` and, for a repeating
@@ -631,11 +644,20 @@ path, never NormPix's own providers - judged by the authority **after the last `
   alarm is ever set); after a **restart or an update** `rearmAll(deliverMissed = true)` hands back reminders that came due while the
   phone was off (once - `wasAlerted`); the boot receiver also re-arms on `TIME_SET`, `TIMEZONE_CHANGED` and the exact-alarm permission
   change; a failed receiver never crashes the app; a payment's reminder is at **9:00**, not at the midnight a date-only payment is stored as
-  (`ReminderDrafts.morningIfDateOnly`).
+  (`ReminderDrafts.morningIfDateOnly`). **Combination fixes (2026-12-09)**: "has it alerted?" is judged against the **latest time it was due**
+  (`ReminderActions.latestDueAt`, `Reminder.wasAlertedAt`), so a later cycle missed while the phone was off is handed back too; an alarm
+  up to a minute early (`EARLY_FIRE_TOLERANCE`) counts for its own time, and the receiver drops the same alarm handed over twice; an
+  overdue repeating reminder keeps an alarm for its next time after a re-arm, an edit, a restore or an Undo (`scheduleIfNeeded(armOverdueRepeat)`;
+  `rearmAll` leaves one that came due in the last 15 min alone, since its own alarm may still be on its way under Doze, then bumps `tick` and
+  re-arms the in-app timer); the scheduler, `ReminderDao` and the card-expiry tracker read the zone and clock **live**, so a time-zone change
+  needs no restart; the in-app timer tells every reminder due at the same moment, never before the clock gets there, and only while the app is
+  started (`repeatOnLifecycle`); writes made before the list loaded load it first.
 - **Card expiry** (`wallet/expiry/`): alerts start on the 1st of the month before the expiry month, daily at 9:00 until the card
   is marked done; per-card state Normal / Expiring soon / Reminder active / Completed in its own store (bank, last four,
   expiry, done); renewal starts a fresh cycle; re-armed after reboot, update, clock or time-zone change; falls back to an
-  in-app notice when notifications are off. The notice is **one banner design everywhere** (2026-11-07, owner: the Wallet's own plain
+  in-app notice when notifications are off - Android's switch **or the app's own "Allow notifications"** (a card is not "reminded" when
+  nothing was posted), and the Wallet notice's "Turn on" sets that switch back on first (expecting the trip to Android's settings, so the
+  app lock does not ask again). The notice is **one banner design everywhere** (2026-11-07, owner: the Wallet's own plain
   box "did not match"): `cardExpiryBanner` in `CardExpiryNotice.kt` builds it, Home's Needs attention stacks it, and
   `CardExpiryNotice` shows it as a stack of one above the card it is about on the Wallet page (press = open the card).
 - Not built: a **re-alert until handled** for a reminder that does not repeat (one notification that stays in the shade is all it

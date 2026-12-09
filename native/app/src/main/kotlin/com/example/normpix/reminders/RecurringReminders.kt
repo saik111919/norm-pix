@@ -9,8 +9,8 @@ import java.time.LocalDateTime
  *
  *  - a payment that is going (not paused, not over) has a reminder: a new one is given its own at once, and one that comes back
  *    from a pause or an end gets it again;
- *  - editing the payment edits its reminder - the name and the line under it (only where the person has not put words of their own
- *    there), and, when the payment's schedule changed, the day it falls on and how it repeats;
+ *  - editing the payment edits its reminder - the name, the line under it and its category (only where the person has not put their
+ *    own there), and, when the payment's schedule or its next day changed, the day it falls on and how it repeats;
  *  - a paused or ended payment has none, since no payment is coming; and a deleted one takes its reminder with it.
  *
  * A reminder the person has taken away from a payment that is still going stays away: nothing here brings it back behind their
@@ -49,13 +49,18 @@ object RecurringReminders {
             return if (comesBack) listOf(Step.Add(draft)) else emptyList()
         }
         if (before == null) return emptyList()
+        // The schedule changed, or the day it is next due moved (an edit that skipped the payments gone by).
         val rescheduled = before.frequency != rule.frequency || before.interval != rule.interval ||
-            before.startDate != rule.startDate || before.endDate != rule.endDate
+            before.startDate != rule.startDate || before.endDate != rule.endDate || before.nextDate != rule.nextDate
+        // The category NormPix gave it for what the payment was: an expense became income, say ("Mark as received", not "paid").
+        val beforeCategory = ReminderDrafts.categoryFor(before.type)
         return linked.mapNotNull { reminder ->
             var next = reminder.copy(
                 // Their own words stay: only what NormPix wrote is rewritten.
                 title = if (reminder.title == words.beforeTitle) words.title else reminder.title,
                 notes = if (reminder.notes == words.beforeSummary) words.summary else reminder.notes,
+                // And their own category: only the one NormPix chose follows the payment's type.
+                category = if (reminder.category == beforeCategory) draft.category else reminder.category,
             )
             if (rescheduled) {
                 // The day the payment now falls on, at the time of day the reminder already rings at.

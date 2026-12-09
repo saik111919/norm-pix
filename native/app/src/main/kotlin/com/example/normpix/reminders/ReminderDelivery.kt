@@ -26,8 +26,10 @@ object ReminderDelivery {
 
     fun deliver(context: Context, reminder: Reminder) {
         val app = context.applicationContext
-        ReminderNotifications.post(app, reminder)
-        // Settings > Notifications > Allow notifications off means nothing alerts: the floating card is an alert too.
+        // The card is on top of the notification, never instead of it: when the notification can't be posted - Allow notifications
+        // off in Settings, or Android not letting NormPix (no permission, the app's or the Reminders channel's switch off) -
+        // nothing alerts, the card included.
+        if (!ReminderNotifications.post(app, reminder)) return
         if (!AppNotifications.allowed(app)) return
         val container = (app as? NormPixApplication)?.container ?: return
         val decision = decideOverlay(overlayContext(app, container.preferences.state.value, appInFront = container.host.visible))

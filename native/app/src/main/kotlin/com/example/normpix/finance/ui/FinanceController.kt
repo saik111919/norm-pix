@@ -383,12 +383,13 @@ class FinanceController(
 
     /**
      * Saves the rule, then immediately records any occurrences already due
-     * (e.g. a rule that started last month).
+     * (e.g. a rule that started last month). Returns the rule as it is stored after that: one whose first payment was today is
+     * already on to its next date (or finished, a single payment), and its reminder is made from that, not from the day just recorded.
      */
     suspend fun saveRecurringRule(rule: RecurringRule): RecurringRule = mutate {
         val saved = it.saveRecurringRule(rule)
         it.processRecurring()
-        saved
+        saved.id?.let { id -> it.recurringRule(id) } ?: saved
     }
 
     /** Saves [t] as the first of a new repeating payment (see [FinanceRepository.saveTransactionAndRepeat]), recording any repeats already due. */
@@ -464,12 +465,12 @@ class FinanceController(
 
     /**
      * Starts recording the loan [loanId]'s EMIs each month, paid from [fromAccountId] (see [FinanceRepository.startLoanEmis]), and
-     * records one that is already due today.
+     * records one that is already due today. Returns the repeating payment as stored after that (on to its next EMI, if one was due).
      */
     suspend fun startLoanEmis(loanId: Long, fromAccountId: Long): RecurringRule = mutate {
         val rule = it.startLoanEmis(loanId, fromAccountId)
         it.processRecurring()
-        rule
+        rule.id?.let { id -> it.recurringRule(id) } ?: rule
     }
 
     /** Stops recording the loan [loanId]'s EMIs each month; gives back the repeating payment that did it (what Undo starts again from). */

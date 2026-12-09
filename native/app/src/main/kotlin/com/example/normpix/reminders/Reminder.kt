@@ -282,6 +282,13 @@ data class Reminder(
     /** Whether it has already alerted for the time it is waiting on: its last alert was at or after that time. */
     fun wasAlerted(): Boolean = lastFiredAt?.let { !it.isBefore(effectiveDueAt) } == true
 
+    /**
+     * Whether it has already alerted for the latest time it came due by [at] ([ReminderActions.latestDueAt]): for a repeating one
+     * left alone, that is the newest of its times gone by - yesterday's alert does not count for today's. False when nothing is due.
+     */
+    fun wasAlertedAt(at: LocalDateTime): Boolean =
+        ReminderActions.latestDueAt(this, at)?.let { due -> lastFiredAt?.let { !it.isBefore(due) } == true } ?: false
+
     /** What finishing it is called on a button: a payment is "paid", money coming in "received", anything else "done". */
     val doneLabel: String
         get() = when (category) {
@@ -317,6 +324,44 @@ data class Reminder(
 object ReminderActions {
     /** Enough steps to catch a daily reminder up over ten years of being ignored; past that it simply takes the next step. */
     private const val MAX_CATCH_UP_STEPS = 4000
+
+    /**
+     * How early an alarm may ring and still count as the reminder's own time: Android can hand an alarm over a little before the
+     * moment it was set for, and that alarm is still this occurrence's, not a stray.
+     */
+    internal val EARLY_FIRE_TOLERANCE: Duration = Duration.ofMinutes(1)
+
+    /**
+     * The latest time [reminder] came due by [at], or null when nothing is due by then (it is finished, its time is still ahead, or
+     * a snooze is still waiting). A reminder that does not repeat has one time; a repeating one left alone came due again at each of
+     * its times since, so this is the newest of them; a snoozed one came due when its snooze ran out, or at a time of its repeat
+     * after that.
+     */
+    fun latestDueAt(reminder: Reminder, at: LocalDateTime): LocalDateTime? {
+        if (reminder.status == ReminderStatus.Completed) return null
+        val rule = reminder.repeatRule
+        if (!rule.repeats) return reminder.effectiveDueAt.takeIf { !it.isAfter(at) }
+        val snoozedUntil = reminder.snoozedUntil
+        if (reminder.status == ReminderStatus.Snoozed && snoozedUntil != null) {
+            if (snoozedUntil.isAfter(at)) return null
+            val cycle = latestCycle(reminder, at)
+            return if (cycle != null && cycle.isAfter(snoozedUntil)) cycle else snoozedUntil
+        }
+        return latestCycle(reminder, at)
+    }
+
+    /** The newest time of [reminder]'s repeat, from its due time on, that is not after [at]; null when its due time is still ahead. */
+    private fun latestCycle(reminder: Reminder, at: LocalDateTime): LocalDateTime? {
+        if (reminder.dueAt.isAfter(at)) return null
+        var latest = reminder.dueAt
+        var steps = 0
+        while (steps++ < MAX_CATCH_UP_STEPS) {
+            val next = reminder.repeatRule.nextOccurrence(latest) ?: break
+            if (next.isAfter(at)) break
+            latest = next
+        }
+        return latest
+    }
 
     /**
      * A one-time reminder completes outright. A repeating one instead advances to

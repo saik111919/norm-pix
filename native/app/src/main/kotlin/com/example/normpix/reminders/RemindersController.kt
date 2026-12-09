@@ -9,7 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -104,23 +106,30 @@ class RemindersController(
     fun findById(id: Long): Reminder? = _state.value.byId(id)
 
     suspend fun addReminder(draft: Reminder): Reminder = mutex.withLock {
+        // A notification's Undo or a receiver can come before the list was ever loaded; loading after the insert would list it twice.
+        if (!loaded) loadLocked()
         val id = dao.insert(draft)
         val saved = draft.copy(id = id)
         _state.update { it.copy(reminders = it.reminders + saved) }
-        scheduleIfNeeded(saved)
+        // One that has alerted before (a deleted reminder taken back with Undo) gets its next time armed if it is overdue; a new one
+        // that is overdue is left for its own alarm to deliver, as it always was.
+        scheduleIfNeeded(saved, armOverdueRepeat = saved.lastFiredAt != null)
         armDueTimer()
         saved
     }
 
     suspend fun updateReminder(updated: Reminder) = mutex.withLock {
+        if (!loaded) loadLocked()
         dao.update(updated)
         replace(updated)
         scheduler.cancel(updated.id!!)
-        scheduleIfNeeded(updated)
+        // Cancelling took away the alarm for its next time too: an overdue repeating one gets it back.
+        scheduleIfNeeded(updated, armOverdueRepeat = true)
         armDueTimer()
     }
 
     suspend fun deleteReminder(id: Long) = mutex.withLock {
+        if (!loaded) loadLocked()
         dao.delete(id)
         scheduler.cancel(id)
         _state.update { s -> s.copy(reminders = s.reminders.filter { it.id != id }) }
@@ -138,7 +147,7 @@ class RemindersController(
         val stored = dao.replaceAll(reminders)
         for (reminder in going) reminder.id?.let { scheduler.cancel(it) }
         _state.update { it.copy(reminders = stored, loading = false) }
-        for (reminder in stored) scheduleIfNeeded(reminder)
+        for (reminder in stored) scheduleIfNeeded(reminder, armOverdueRepeat = true)
         armDueTimer()
         stored
     }
@@ -155,6 +164,10 @@ class RemindersController(
      * zone moved). With [deliverMissed] it also returns the reminders that came due while no alarm could ring - the phone was off,
      * or NormPix was being updated - and were never alerted, so the caller can deliver them now instead of leaving them silent.
      * Each is returned once: [alerted] records it.
+     *
+     * A repeating reminder that is overdue - it alerted and was left alone, or its time passed unseen - gets an alarm for its next
+     * time, or it would never ring again. "Alerted" is about its latest time ([Reminder.wasAlertedAt]): one that rang yesterday and
+     * missed today's time while the phone was off is handed back for today.
      */
     suspend fun rearmAll(deliverMissed: Boolean = false): List<Reminder> = mutex.withLock {
         if (!loaded) loadLocked()
@@ -164,26 +177,42 @@ class RemindersController(
             if (reminder.status == ReminderStatus.Completed) continue
             if (reminder.effectiveDueAt.isAfter(now)) {
                 scheduler.schedule(reminder)
-            } else if (deliverMissed && !reminder.wasAlerted()) {
-                missed += reminder
+                continue
+            }
+            val latest = ReminderActions.latestDueAt(reminder, now)
+            val alerted = reminder.wasAlertedAt(now)
+            when {
+                deliverMissed && !alerted -> missed += reminder
+                // Came due a moment ago and has not rung: Android may still be holding its alarm back (an idle phone, an alarm that
+                // is not exact). An alarm for the next time would take that one's place, so it is left to ring.
+                !alerted && latest != null && latest.isAfter(now.minus(ALARM_ON_ITS_WAY)) -> Unit
+                else -> ReminderActions.nextCycle(reminder, now)?.let { scheduler.scheduleAt(reminder, it) }
             }
         }
+        // Back from the background, or the clock moved: what came due meanwhile moves to the overdue list now.
+        _state.update { it.copy(tick = it.tick + 1) }
+        armDueTimer()
         missed
     }
 
     /**
      * A reminder has just alerted (a notification, and a card where one was shown): that is recorded, and a repeating one that is
      * still not dealt with gets an alarm for its next time, so leaving one occurrence alone does not silence all the others.
+     *
+     * An alarm Android rang a little early ([ReminderActions.EARLY_FIRE_TOLERANCE]) is stamped with the time it was for: the
+     * reminder counts as alerted for it, and the next alarm is the time after it - not the same time again a few seconds later.
      */
     suspend fun alerted(id: Long) = mutex.withLock {
         if (!loaded) loadLocked()
         val current = _state.value.byId(id) ?: return@withLock
         if (current.status == ReminderStatus.Completed) return@withLock
         val now = clock()
-        val updated = current.copy(lastFiredAt = now)
+        val due = ReminderActions.latestDueAt(current, now.plus(ReminderActions.EARLY_FIRE_TOLERANCE))
+        val firedAt = if (due != null && due.isAfter(now)) due else now
+        val updated = current.copy(lastFiredAt = firedAt)
         dao.update(updated)
         replace(updated)
-        ReminderActions.nextCycle(current, now)?.let { scheduler.scheduleAt(current, it) }
+        ReminderActions.nextCycle(current, firedAt)?.let { scheduler.scheduleAt(current, it) }
         armDueTimer()
     }
 
@@ -194,7 +223,7 @@ class RemindersController(
         dao.update(updated)
         replace(updated)
         scheduler.cancel(id)
-        scheduleIfNeeded(updated)
+        scheduleIfNeeded(updated, armOverdueRepeat = true)
         armDueTimer()
     }
 
@@ -202,34 +231,67 @@ class RemindersController(
         _state.update { s -> s.copy(reminders = s.reminders.map { if (it.id == updated.id) updated else it }) }
     }
 
-    private suspend fun scheduleIfNeeded(reminder: Reminder) {
-        if (reminder.status != ReminderStatus.Completed) scheduler.schedule(reminder)
+    /**
+     * Arms [reminder]'s alarm for its time (the scheduler leaves out a time already gone by). With [armOverdueRepeat], a repeating one
+     * that is already overdue gets an alarm for its next time instead - its alarm was just cancelled, or never set again - so it is
+     * not left silent for good.
+     */
+    private suspend fun scheduleIfNeeded(reminder: Reminder, armOverdueRepeat: Boolean) {
+        if (reminder.status == ReminderStatus.Completed) return
+        scheduler.schedule(reminder)
+        val now = clock()
+        if (armOverdueRepeat && !reminder.effectiveDueAt.isAfter(now)) {
+            ReminderActions.nextCycle(reminder, now)?.let { scheduler.scheduleAt(reminder, it) }
+        }
     }
 
     /**
-     * Re-arms a single timer to the soonest due time across active/snoozed
-     * reminders - one shared timer, not one per reminder. Must follow every
-     * mutation, or [onDue] silently stops firing after the first one comes due.
+     * Re-arms a single timer to the soonest due time across active/snoozed reminders - one shared timer, not one per reminder. Must
+     * follow every mutation (it is called holding [mutex]), or [onDue] silently stops firing after the first one comes due.
+     *
+     * Every reminder due at that same moment is told, not just one of them (two payments at 9:00 are two alerts). The wait lasts until
+     * the clock really is there - a delay can end a moment early, and a gap under a millisecond rounds to none, which spun this round
+     * telling the same reminder again and again - and what it tells is looked at again under the lock, as it is then.
      */
     private fun armDueTimer() {
         dueTimer?.cancel()
+        dueTimer = null
         val now = clock()
-        val soonest = _state.value.reminders
-            .filter { it.status != ReminderStatus.Completed && it.effectiveDueAt.isAfter(now) }
-            .minByOrNull { it.effectiveDueAt } ?: return
-        val delayMs = Duration.between(now, soonest.effectiveDueAt).toMillis().coerceAtLeast(0)
-        val soonestId = soonest.id
+        val pending = _state.value.reminders.filter { it.status != ReminderStatus.Completed && it.effectiveDueAt.isAfter(now) }
+        val soonest = pending.minOfOrNull { it.effectiveDueAt } ?: return
+        val ids = pending.filter { it.effectiveDueAt == soonest }.mapNotNull { it.id }.toSet()
         dueTimer = scope.launch {
-            delay(delayMs)
-            val current = soonestId?.let(::findById)
-            if (current != null) _due.emit(current)
-            _state.update { it.copy(tick = it.tick + 1) }
-            armDueTimer()
+            while (true) {
+                val left = Duration.between(clock(), soonest)
+                if (left.isNegative || left.isZero) break
+                delay(left.toMillis().coerceAtLeast(1L))
+            }
+            mutex.withLock {
+                // A change made while this waited for the lock has set a timer of its own.
+                currentCoroutineContext().ensureActive()
+                val at = clock()
+                for (id in ids) {
+                    val current = _state.value.byId(id) ?: continue
+                    if (current.status != ReminderStatus.Completed && !current.effectiveDueAt.isAfter(at)) _due.emit(current)
+                }
+                _state.update { it.copy(tick = it.tick + 1) }
+                // This timer is done: the next is set without cancelling the one still running here.
+                dueTimer = null
+                armDueTimer()
+            }
         }
     }
 
     fun close() {
         dueTimer?.cancel()
+    }
+
+    private companion object {
+        /**
+         * How long after its time an alarm that has not rung yet is taken to be still on its way (Android holds alarms back while the
+         * phone is idle, and an alarm that is not exact rings within a window) rather than lost; [rearmAll] leaves it alone till then.
+         */
+        val ALARM_ON_ITS_WAY: Duration = Duration.ofMinutes(15)
     }
 }
 

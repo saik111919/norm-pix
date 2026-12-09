@@ -171,6 +171,8 @@ class MainActivity : FragmentActivity() {
         if (id >= 0) {
             container.reminderAlerts.value = id
             intent?.removeExtra(ReminderNotifications.EXTRA_REMINDER_ID)
+            // The notification's own "Open" button does not take it away (only a tap on its body does): the alert screen is up now.
+            ReminderNotifications.cancelPosted(this, id)
         }
         if (intent?.getBooleanExtra(CardExpiryNotifications.EXTRA_OPEN_WALLET, false) == true) {
             container.walletRequests.value = true
