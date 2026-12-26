@@ -67,6 +67,22 @@ class PictureDecodingTest {
     }
 
     @Test
+    fun aMirroredCameraReceiptIsReadableLeftToRight() {
+        val file = File(context.cacheDir, "mirrored.jpg")
+        val original = Bitmap.createBitmap(60, 40, Bitmap.Config.ARGB_8888)
+        original.eraseColor(Color.BLACK)
+        android.graphics.Canvas(original).drawRect(0f, 0f, 30f, 40f, android.graphics.Paint().apply { color = Color.WHITE })
+        file.outputStream().use { original.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        ExifInterface(file.absolutePath).apply {
+            setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_FLIP_HORIZONTAL.toString())
+            saveAttributes()
+        }
+        val bitmap = assertNotNull(decodePicture(resolver, serve("mirrored.jpg", file.readBytes()), 3000))
+        kotlin.test.assertTrue(Color.red(bitmap.getPixel(10, 20)) < 20)
+        kotlin.test.assertTrue(Color.red(bitmap.getPixel(50, 20)) > 235)
+    }
+
+    @Test
     fun `what isn't a picture is nothing, and nothing is read from it`() {
         val text = serve("note.txt", "Paid ₹250 to Swiggy".toByteArray())
         assertNull(decodePicture(resolver, text, maxSide = 3_000))

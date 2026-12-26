@@ -95,6 +95,33 @@ fun creditRoom(limit: Long?, balance: Long): CreditRoom? =
     limit?.let { CreditRoom(limit = it, owed = maxOf(0L, -balance), available = it + balance) }
 
 /**
+ * A credit card's effective balance for credit-limit utilization: its direct ledger [balances] entry PLUS the remaining negative
+ * balance (unbilled principal) of every child EMI sub-loan tied to [cardId]. Preserves credit overpayments (`direct > 0`), releases
+ * limit automatically as each monthly EMI principal is billed and paid, and respects historical `asOf` snapshots.
+ */
+fun effectiveCardBalance(cardId: Long, balances: Map<Long, Long>, accounts: List<Account>): Long {
+    val direct = balances[cardId] ?: 0L
+    var subLoanDebt = 0L
+    for (a in accounts) {
+        if (a.loan?.parentAccountId == cardId) {
+            val id = a.id ?: continue
+            val bal = balances[id] ?: 0L
+            if (bal < 0L) subLoanDebt += bal
+        }
+    }
+    return direct + subLoanDebt
+}
+
+/** How spending is attributed when bulk purchases are converted to EMIs. */
+enum class SpendingMode(val label: String) {
+    /** Monthly EMI principal repayments count under the purchase category each month; upfront financed swipes are excluded. */
+    CashFlow("Cash flow"),
+
+    /** Original bulk purchases count in full on their purchase date; monthly EMI principal transfers are excluded. */
+    Accrual("Purchases"),
+}
+
+/**
  * What is left once [amount] is paid toward a card that owes [owed] (both in minor units, [owed] never negative). Paying the
  * whole bill leaves nothing owed; paying more than the bill leaves the difference with the bank as [creditAfter] - the card is
  * then "in credit", and that money counts toward what can be spent on it next.

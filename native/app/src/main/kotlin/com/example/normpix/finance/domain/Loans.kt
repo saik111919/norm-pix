@@ -21,6 +21,12 @@ import java.util.Locale
 /** The most a loan's yearly interest can be, in basis points (1 bp = 0.01%): 100%. */
 const val MAX_LOAN_RATE_BP = 10_000
 
+/** The most tax on EMI interest (in basis points): 50%. Indian credit-card EMI interest attracts 18% GST (1800 bp). */
+const val MAX_LOAN_TAX_BP = 5_000
+
+/** Standard 18% GST on Indian credit-card EMI interest, in basis points. */
+const val INDIAN_CC_EMI_GST_BP = 1_800
+
 /** The longest a loan can run, in months: 50 years. */
 const val MAX_LOAN_MONTHS = 600
 
@@ -29,10 +35,14 @@ const val LOANS_CATEGORY = "Loans & EMI"
 
 /**
  * What was borrowed and how it is paid back. All amounts are minor units. [rateBp] is the interest a year in basis points (1050 =
- * 10.50%). [emi] is the fixed monthly payment and [tenureMonths] how many of them the loan was meant to take; the two belong
- * together (one is worked out from the other when a loan is made, see [emiFor] and [monthsToPay]) but are kept apart because a
- * lender's own EMI is rounded and a loan is read from the EMI it really has. [start] is the day of the first EMI; the next ones fall
- * on the same day of each following month ([dateOf]).
+ * 10.50%). [emi] is the fixed monthly payment (principal + pre-tax interest) and [tenureMonths] how many of them the loan was meant to
+ * take; the two belong together (one is worked out from the other when a loan is made, see [emiFor] and [monthsToPay]) but are kept apart
+ * because a lender's own EMI is rounded and a loan is read from the EMI it really has. [start] is the day of the first EMI; the next ones
+ * fall on the same day of each following month ([dateOf]).
+ *
+ * For a bulk-purchase or credit-card EMI (DB v19), [parentAccountId] names the funding card/bank account (making this a hidden child
+ * sub-loan), [taxBp] holds the tax on monthly interest (e.g. 1800 for 18% Indian GST), and [categoryId] holds the purchase expense
+ * category so monthly principal repayments count under that category in Cash-Basis spending.
  */
 data class LoanTerms(
     val principal: Long,
@@ -40,6 +50,9 @@ data class LoanTerms(
     val tenureMonths: Int,
     val emi: Long,
     val start: LocalDate,
+    val parentAccountId: Long? = null,
+    val taxBp: Int = 0,
+    val categoryId: Long? = null,
 ) {
     /** The day of EMI number [index] (0 = the first): [start] and as many months on, the 31st becoming the month's last day where it is shorter. */
     fun dateOf(index: Int): LocalDate = start.plusMonths(index.toLong())
@@ -51,14 +64,16 @@ enum class LoanFault(val advice: String, val reason: String) {
     Rate("Enter an interest rate from 0% to 100% a year.", "has a loan interest rate outside 0% to 100% a year"),
     Tenure("Enter a number of months from 1 to $MAX_LOAN_MONTHS.", "has a loan length outside 1 to $MAX_LOAN_MONTHS months"),
     Emi("Enter an EMI above zero.", "has a loan EMI that is not above zero"),
+    Tax("Enter an interest tax rate from 0% to 50%.", "has a loan interest tax rate outside 0% to 50%"),
 }
 
-/** The first thing wrong with these terms, or null when they hold: an amount above zero, a rate of 0-100%, 1-600 months, an EMI above zero. */
+/** The first thing wrong with these terms, or null when they hold: an amount above zero, a rate of 0-100%, 1-600 months, an EMI above zero, and tax 0-50%. */
 fun LoanTerms.fault(): LoanFault? = when {
     principal <= 0 -> LoanFault.Principal
     rateBp !in 0..MAX_LOAN_RATE_BP -> LoanFault.Rate
     tenureMonths !in 1..MAX_LOAN_MONTHS -> LoanFault.Tenure
     emi <= 0 -> LoanFault.Emi
+    taxBp !in 0..MAX_LOAN_TAX_BP -> LoanFault.Tax
     else -> null
 }
 
@@ -66,6 +81,7 @@ fun LoanTerms.fault(): LoanFault? = when {
 
 private val PRECISION = MathContext(60)
 private val DIVISOR = BigDecimal(12 * 10_000)
+private val BP_DIVISOR = BigDecimal(10_000)
 
 /**
  * A month's interest on [outstanding]: the yearly rate over twelve, rounded half up to a paisa. The rate in bp over 120,000 is the
@@ -73,6 +89,73 @@ private val DIVISOR = BigDecimal(12 * 10_000)
  */
 fun interestOn(outstanding: Long, rateBp: Int): Long =
     BigDecimal.valueOf(outstanding).multiply(BigDecimal.valueOf(rateBp.toLong())).divide(DIVISOR, 0, RoundingMode.HALF_UP).toLong()
+
+/** Tax (e.g. 18% GST) on an amount in minor units at [taxBp] basis points, rounded half up to the paisa. */
+fun taxOnAmount(amount: Long, taxBp: Int): Long {
+    if (amount <= 0L || taxBp <= 0) return 0L
+    return BigDecimal.valueOf(amount).multiply(BigDecimal.valueOf(taxBp.toLong())).divide(BP_DIVISOR, 0, RoundingMode.HALF_UP).toLong()
+}
+
+/**
+ * For an Indian "No-Cost EMI" on a purchase price of [price] over [months] at a bank reducing rate of [rateBp] bp p.a., the upfront
+ * merchant instant discount `D` such that financing `P' = price - D` produces `months * emiFor(P', rateBp, months) ≈ price`.
+ * Returns `0L` when [rateBp] == 0 or [months] <= 1.
+ */
+fun noCostInstantDiscount(price: Long, rateBp: Int, months: Int): Long {
+    if (price <= 0L || rateBp <= 0 || months <= 1) return 0L
+    val i = BigDecimal.valueOf(rateBp.toLong()).divide(DIVISOR, PRECISION)
+    val growth = BigDecimal.ONE.add(i).pow(months, PRECISION)
+    // Present value of an annuity of (price / months) per month at monthly rate i:
+    // P' = (price / months) * ((1 + i)^n - 1) / (i * (1 + i)^n)
+    val pvFactor = growth.subtract(BigDecimal.ONE).divide(i.multiply(growth), PRECISION)
+    val financed = BigDecimal.valueOf(price)
+        .multiply(pvFactor)
+        .divide(BigDecimal(months), 0, RoundingMode.HALF_UP)
+        .toLong()
+        .coerceIn(1L, price)
+    return (price - financed).coerceAtLeast(0L)
+}
+
+/** Full cost preview of a bulk-purchase EMI (standard or No-Cost), including 18% GST on interest and processing fee. */
+data class PurchaseEmiQuote(
+    val financedPrincipal: Long,
+    val upfrontDiscount: Long,
+    val baseEmi: Long,
+    val totalInterest: Long,
+    val totalTax: Long,
+    val processingFeeTotal: Long,
+) {
+    /** Extra out-of-pocket cost above the purchase price (interest after any instant discount + GST on interest + processing fee with GST). */
+    val extraCost: Long get() = (totalInterest - upfrontDiscount).coerceAtLeast(0L) + totalTax + processingFeeTotal
+}
+
+fun quotePurchaseEmi(
+    purchaseAmount: Long,
+    downPayment: Long,
+    rateBp: Int,
+    months: Int,
+    noCost: Boolean,
+    taxBp: Int,
+    processingFee: Long = 0L,
+    processingFeeTaxBp: Int = taxBp,
+    start: LocalDate = LocalDate.now().plusMonths(1),
+): PurchaseEmiQuote? {
+    val netBeforeDiscount = purchaseAmount - downPayment
+    if (netBeforeDiscount <= 0L || months !in 1..MAX_LOAN_MONTHS || rateBp !in 0..MAX_LOAN_RATE_BP || taxBp !in 0..MAX_LOAN_TAX_BP) return null
+    val discount = if (noCost) noCostInstantDiscount(netBeforeDiscount, rateBp, months) else 0L
+    val financed = (netBeforeDiscount - discount).coerceAtLeast(1L)
+    val emi = emiFor(financed, rateBp, months)
+    val schedule = loanSchedule(financed, rateBp, emi, taxBp = taxBp) { start.plusMonths(it.toLong()) } ?: return null
+    val feeTotal = processingFee.coerceAtLeast(0L) + taxOnAmount(processingFee.coerceAtLeast(0L), processingFeeTaxBp)
+    return PurchaseEmiQuote(
+        financedPrincipal = financed,
+        upfrontDiscount = discount,
+        baseEmi = emi,
+        totalInterest = schedule.sumOf { it.interest },
+        totalTax = schedule.sumOf { it.tax },
+        processingFeeTotal = feeTotal,
+    )
+}
 
 /**
  * The EMI that pays [principal] off in [months] at [rateBp] a year: P * i * (1 + i)^n / ((1 + i)^n - 1) with i the monthly rate, or
@@ -122,7 +205,7 @@ private fun amortise(outstanding: Long, rateBp: Int, emi: Long): List<Step>? {
     return steps
 }
 
-/** One month of a loan: its [date], what of the payment is [principal] and what is [interest], and what is still owed after it. */
+/** One month of a loan: its [date], what of the payment is [principal], [interest], and [tax] (e.g. GST), and what is still owed after it. */
 data class LoanInstalment(
     /** 1 for the next one to pay, counting up. */
     val number: Int,
@@ -130,18 +213,25 @@ data class LoanInstalment(
     val principal: Long,
     val interest: Long,
     val outstandingAfter: Long,
+    val tax: Long = 0L,
 ) {
-    /** What is paid that month: the principal and the interest. */
-    val payment: Long get() = principal + interest
+    /** What is paid that month: the principal, the interest, and any tax on the interest. */
+    val payment: Long get() = principal + interest + tax
 }
 
 /**
  * The months still to pay for a loan that has [outstanding] left, paid with [emi]: for each, its date ([dateOf] says the day of the
  * n-th, counting from 0), the split of the payment and what is owed after it. Empty once nothing is owed; null when it never ends.
  */
-fun loanSchedule(outstanding: Long, rateBp: Int, emi: Long, dateOf: (Int) -> LocalDate): List<LoanInstalment>? =
+fun loanSchedule(
+    outstanding: Long,
+    rateBp: Int,
+    emi: Long,
+    taxBp: Int = 0,
+    dateOf: (Int) -> LocalDate,
+): List<LoanInstalment>? =
     amortise(outstanding, rateBp, emi)?.mapIndexed { row, step ->
-        LoanInstalment(row + 1, dateOf(row), step.principal, step.interest, step.outstandingAfter)
+        LoanInstalment(row + 1, dateOf(row), step.principal, step.interest, step.outstandingAfter, tax = taxOnAmount(step.interest, taxBp))
     }
 
 /** How many months an EMI takes to pay a loan off ([monthsToPay]). */
@@ -180,7 +270,10 @@ class LoanOutlook(val outstanding: Long, val schedule: List<LoanInstalment>) {
     /** The interest that will still be paid if every EMI is paid on time. */
     val interestLeft: Long get() = schedule.sumOf { it.interest }
 
-    /** The next EMI: its day, and how much of it is principal and how much interest; null once paid off. */
+    /** The tax on interest (e.g. 18% GST on CC EMIs) still to be paid if every EMI is paid on time. */
+    val taxLeft: Long get() = schedule.sumOf { it.tax }
+
+    /** The next EMI: its day, and how much of it is principal, interest, and tax; null once paid off. */
     val next: LoanInstalment? get() = schedule.firstOrNull()
 }
 
@@ -189,7 +282,7 @@ class LoanOutlook(val outstanding: Long, val schedule: List<LoanInstalment>) {
  * own EMI and rate, the next EMI being number [nextIndex] of its own days ([nextEmiIndex]). Null when the EMI can never pay it off.
  */
 fun loanOutlook(terms: LoanTerms, outstanding: Long, nextIndex: Int): LoanOutlook? =
-    loanSchedule(outstanding, terms.rateBp, terms.emi) { terms.dateOf(nextIndex + it) }?.let { LoanOutlook(outstanding, it) }
+    loanSchedule(outstanding, terms.rateBp, terms.emi, taxBp = terms.taxBp) { terms.dateOf(nextIndex + it) }?.let { LoanOutlook(outstanding, it) }
 
 /**
  * Which EMI (counting from 0 at [LoanTerms.start]) is the next to pay. With none recorded yet, the first on or after [today] (or the
@@ -252,6 +345,7 @@ data class LoanEmi(
     val interest: Long,
     val interestCategoryId: Long? = null,
     val payee: String? = null,
+    val tax: Long = 0L,
 )
 
 private val MONTH_YEAR = DateTimeFormatter.ofPattern("MMM yyyy", Locale.ENGLISH)
@@ -261,14 +355,16 @@ fun loanEmiNote(at: LocalDateTime, part: String): String = "EMI ${MONTH_YEAR.for
 
 /**
  * The entries one EMI makes, to be saved together or not at all: a Transfer of the principal from the paying account to the loan - what
- * is owed goes down, and no money is spent - and an Expense of the interest from the same account in [LoanEmi.interestCategoryId],
- * which is spending. A part that is zero makes no entry. Throws [FinanceValidationException] when the EMI makes no sense.
+ * is owed goes down, and no money is spent - an Expense of the interest, and (when [LoanEmi.tax] > 0, e.g. 18% GST on CC EMI interest)
+ * an Expense for the tax from the same account in [LoanEmi.interestCategoryId]. A part that is zero makes no entry.
+ * Throws [FinanceValidationException] when the EMI makes no sense.
  */
 fun loanEmiEntries(emi: LoanEmi, now: LocalDateTime): List<FinanceTransaction> {
     if (emi.principal < 0 || emi.interest < 0) throw FinanceValidationException("The principal and the interest can't be negative.")
-    if (emi.principal == 0L && emi.interest == 0L) throw FinanceValidationException("Enter the principal, the interest, or both.")
+    if (emi.tax < 0) throw FinanceValidationException("The tax can't be negative.")
+    if (emi.principal == 0L && emi.interest == 0L && emi.tax == 0L) throw FinanceValidationException("Enter the principal, the interest, or both.")
     if (emi.fromAccountId == emi.loanId) throw FinanceValidationException("Pay the EMI from another account.")
-    if (emi.interest > 0 && emi.interestCategoryId == null) throw FinanceValidationException("Choose a category for the interest.")
+    if ((emi.interest > 0 || emi.tax > 0) && emi.interestCategoryId == null) throw FinanceValidationException("Choose a category for the interest.")
     return buildList {
         if (emi.principal > 0) {
             add(
@@ -299,6 +395,21 @@ fun loanEmiEntries(emi: LoanEmi, now: LocalDateTime): List<FinanceTransaction> {
                 ),
             )
         }
+        if (emi.tax > 0) {
+            add(
+                FinanceTransaction(
+                    type = TransactionType.Expense,
+                    amount = emi.tax,
+                    accountId = emi.fromAccountId,
+                    categoryId = emi.interestCategoryId,
+                    occurredAt = emi.at,
+                    payee = emi.payee,
+                    note = loanEmiNote(emi.at, "GST"),
+                    createdAt = now,
+                    updatedAt = now,
+                ),
+            )
+        }
     }
 }
 
@@ -319,23 +430,24 @@ fun emiInterestCategory(categories: List<Category>): Category? =
  * repeating payment's. An EMI already recorded by hand is not recorded again ([emiCovered]), and once nothing is owed it ends.
  */
 
-/** How one payment onto a loan splits: [principal] lowers what is owed, [interest] is spending. */
-data class EmiSplit(val principal: Long, val interest: Long) {
-    val total: Long get() = principal + interest
+/** How one payment onto a loan splits: [principal] lowers what is owed, [interest] and [tax] (e.g. GST) are spending. */
+data class EmiSplit(val principal: Long, val interest: Long, val tax: Long = 0L) {
+    val total: Long get() = principal + interest + tax
 }
 
 /**
- * How a payment of [payment] splits when [owed] is still owed at [rateBp] a year: a month's interest on what is owed ([interestOn]) and
- * the rest principal - or, in the month that pays the loan off (what is owed and its interest come to no more than the payment and 5%
- * over, as in [loanSchedule]), exactly what is left and its interest. A payment that does not cover the month's interest is all interest.
+ * How a payment of [payment] splits when [owed] is still owed at [rateBp] a year: a month's interest on what is owed ([interestOn]),
+ * tax on that interest at [taxBp] bp (billed on top of the base EMI, matching Indian credit-card EMIs), and the rest principal - or,
+ * in the month that pays the loan off (what is owed and its interest come to no more than the payment and 5% over, as in [loanSchedule]),
+ * exactly what is left and its interest. A payment that does not cover the month's interest is all interest.
  * Null once nothing is owed, or for no payment.
  */
-fun emiSplit(owed: Long, rateBp: Int, payment: Long): EmiSplit? {
+fun emiSplit(owed: Long, rateBp: Int, payment: Long, taxBp: Int = 0): EmiSplit? {
     if (owed <= 0 || payment <= 0) return null
     val interest = interestOn(owed, rateBp)
-    if (owed + interest <= payment + slack(payment)) return EmiSplit(owed, interest)
-    if (payment <= interest) return EmiSplit(0, payment)
-    return EmiSplit(payment - interest, interest)
+    if (owed + interest <= payment + slack(payment)) return EmiSplit(owed, interest, taxOnAmount(interest, taxBp))
+    if (payment <= interest) return EmiSplit(0, payment, taxOnAmount(payment, taxBp))
+    return EmiSplit(payment - interest, interest, taxOnAmount(interest, taxBp))
 }
 
 /** What a note of an EMI's entries starts with ([loanEmiNote]): how a payment onto a loan made with Record EMI is known as an EMI. */

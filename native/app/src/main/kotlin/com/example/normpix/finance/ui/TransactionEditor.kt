@@ -10,19 +10,25 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.CreditCard
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.ButtonDefaults
@@ -45,13 +51,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import com.example.normpix.banks.ui.AccountBadge
 import com.example.normpix.finance.domain.Account
 import com.example.normpix.navigation.LocalAppContainer
 
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.normpix.finance.domain.Category
 import com.example.normpix.finance.domain.CategoryType
@@ -69,6 +78,9 @@ import com.example.normpix.finance.domain.cardBillTarget
 import com.example.normpix.finance.domain.creditRoom
 import com.example.normpix.finance.domain.minorToInputText
 import com.example.normpix.finance.domain.parseMinorUnits
+import com.example.normpix.finance.share.ExistingEntryActionCard
+import com.example.normpix.finance.share.ExistingEntryMatch
+import com.example.normpix.finance.share.ExistingEntryPlan
 import com.example.normpix.finance.share.PaymentAppReceipts
 import com.example.normpix.finance.share.PictureText
 import com.example.normpix.finance.share.ShareNotice
@@ -77,6 +89,7 @@ import com.example.normpix.finance.share.SharedTextReading
 import com.example.normpix.finance.share.SharedTransactionImport
 import com.example.normpix.finance.share.SharedTransactionPrefill
 import com.example.normpix.ui.components.AppLoadingState
+import com.example.normpix.ui.components.LocalAppScope
 import com.example.normpix.ui.components.LocalOverlays
 import com.example.normpix.ui.components.LocalSnackbars
 import com.example.normpix.ui.components.DiscardChangesGuard
@@ -85,6 +98,7 @@ import com.example.normpix.ui.components.ProvideArtworkSeed
 import com.example.normpix.ui.components.RevealVisibility
 import com.example.normpix.ui.components.politeLiveRegion
 import com.example.normpix.ui.components.rememberAppHaptics
+import com.example.normpix.ui.theme.AppIconSizes
 import com.example.normpix.ui.theme.AppMotion
 import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
@@ -120,6 +134,8 @@ fun TransactionEditorSheet(
      * deleted since is left for the user to pick.
      */
     copyOf: FinanceTransaction? = null,
+    /** Switches a new expense into the EMI setup flow pre-filled with whatever has been typed so far. */
+    onPayInEmis: ((PurchaseEmiSeed) -> Unit)? = null,
 ) {
     if (existingId == null) {
         TransactionEditor(
@@ -130,6 +146,7 @@ fun TransactionEditorSheet(
             initialPersonId = initialPersonId,
             prefill = prefill,
             copyOf = copyOf,
+            onPayInEmis = onPayInEmis,
         )
         return
     }
@@ -165,6 +182,7 @@ private fun TransactionEditor(
     initialPersonId: Long? = null,
     prefill: SharedTransactionPrefill? = null,
     copyOf: FinanceTransaction? = null,
+    onPayInEmis: ((PurchaseEmiSeed) -> Unit)? = null,
 ) {
     val controller = LocalFinance.current
     val finance = rememberFinanceState()
@@ -172,7 +190,11 @@ private fun TransactionEditor(
     val snackbars = LocalSnackbars.current
     val haptics = rememberAppHaptics()
     val scope = rememberCoroutineScope()
-    val isEditing = existing != null
+    val appScope = LocalAppScope.current
+    // Starts from [existing], or switches to an already-recorded entry when the user chooses to update it from a shared receipt.
+    var activeExisting by remember { mutableStateOf(existing) }
+    val isEditing = activeExisting != null
+    val isFinanced = activeExisting?.financedByAccountId != null
 
     var type by remember { mutableStateOf(prefill?.type ?: initialType) }
     // A shared message that doesn't say which way the money went leaves the type unchosen: the user picks it.
@@ -200,7 +222,7 @@ private fun TransactionEditor(
     // A shared receipt that shows an account's number, which none of the user's accounts is known by, starts with no account
     // chosen: the default one would be a guess about which account the money moved through.
     val startAccountId = existing?.accountId
-        ?: (copyOf?.accountId ?: prefill?.accountId ?: initialAccountId)?.takeIf { id -> finance.activeAccounts.any { it.id == id } }
+        ?: (copyOf?.accountId ?: prefill?.accountId ?: initialAccountId)?.takeIf { id -> finance.visibleActiveAccounts.any { it.id == id } }
         ?: finance.defaultAccount?.id?.takeIf { prefill?.accountNeedsChoice != true }
     var accountId by remember { mutableStateOf(startAccountId) }
     val walletCards = LocalWalletCards.current
@@ -208,12 +230,12 @@ private fun TransactionEditor(
     var toAccountId by remember {
         mutableStateOf(
             existing?.toAccountId
-                ?: copyOf?.toAccountId?.takeIf { id -> id != startAccountId && finance.activeAccounts.any { it.id == id } }
+                ?: copyOf?.toAccountId?.takeIf { id -> id != startAccountId && finance.visibleActiveAccounts.any { it.id == id } }
                 // A shared payment to the user's own credit card arrives as that card's bill: a transfer onto it; one to another of
                 // their accounts, as a transfer to that account. Where that account couldn't be told, none is picked for them.
-                ?: prefill?.toAccountId?.takeIf { id -> finance.activeAccounts.any { it.id == id } }
+                ?: prefill?.toAccountId?.takeIf { id -> finance.visibleActiveAccounts.any { it.id == id } }
                 ?: if (initialType == TransactionType.Transfer && prefill?.toAccountNeedsChoice != true) {
-                    finance.activeAccounts.firstOrNull { it.id != startAccountId }?.id
+                    finance.visibleActiveAccounts.firstOrNull { it.id != startAccountId }?.id
                 } else {
                     null
                 },
@@ -231,10 +253,10 @@ private fun TransactionEditor(
     var tagIds by remember { mutableStateOf(existing?.tagIds ?: copyOf?.tagIds?.filterTo(LinkedHashSet()) { finance.tag(it) != null }.orEmpty()) }
     // One part of a split payment: every part, as stored, so the Split field can say how many there are and open them. Such a part is
     // saved on its own (what the parts share changes in every part with it), can't change kind and can't repeat.
-    val isSplitPart = existing?.splitGroup != null
-    val splitRows by produceState(emptyList<FinanceTransaction>(), existing?.splitGroup, finance.revision) {
+    val isSplitPart = activeExisting?.splitGroup != null
+    val splitRows by produceState(emptyList<FinanceTransaction>(), activeExisting?.splitGroup, finance.revision) {
         value = try {
-            existing?.splitGroup?.let { controller.repository.splitParts(it) }.orEmpty()
+            activeExisting?.splitGroup?.let { controller.repository.splitParts(it) }.orEmpty()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -266,6 +288,11 @@ private fun TransactionEditor(
     // A payment read from an attached picture is looked for among those already recorded, as a shared one is.
     var readFromPicture by remember { mutableStateOf(false) }
     var pictureReference by remember { mutableStateOf<String?>(null) }
+    // An existing entry matched by this share (or by reading a receipt attached here), and state if the user switches to update it.
+    var liveMatch by remember { mutableStateOf(prefill?.existingMatch) }
+    var matchSourcePrefill by remember { mutableStateOf(prefill) }
+    var updatingExisting by remember { mutableStateOf<ExistingEntryPlan?>(null) }
+    var savedNewDraft by remember { mutableStateOf<NewDraftSnapshot?>(null) }
     // What reading a picture attached here came to, said at the top of the form (kept while it hides, to ease it out),
     // and what went wrong getting one, said under the picture field: a snackbar would sit under this sheet.
     var pictureNote by remember { mutableStateOf<PictureNote?>(null) }
@@ -276,8 +303,9 @@ private fun TransactionEditor(
     var typeTouched by remember { mutableStateOf(false) }
     var dateTouched by remember { mutableStateOf(false) }
     var accountTouched by remember { mutableStateOf(false) }
-    // A draft the form didn't save goes with it (a save files its own copy).
-    DisposableEffect(Unit) { onDispose { pictureStore?.discard(draftPicture) } }
+    // A draft the form didn't save goes with it (a save files its own copy), unless handed off to "Pay in EMIs".
+    var pictureHandedOff by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose { if (!pictureHandedOff) pictureStore?.discard(draftPicture) } }
 
     var amountError by remember { mutableStateOf<String?>(null) }
     val amountFocus = remember { FocusRequester() }
@@ -291,17 +319,17 @@ private fun TransactionEditor(
     val role = type.role()
 
     fun snapshot() = listOf(
-        type, amount, payee, note, categoryId, accountId, toAccountId, occurredAt, personId, repeat, keptPicture, draftPicture?.path,
-        tagIds.sorted(),
+        activeExisting?.id, type, amount, payee, note, categoryId, accountId, toAccountId, occurredAt, personId, repeat,
+        keptPicture, draftPicture?.path, tagIds.sorted(),
     ).joinToString("|")
     val initialSnapshot = remember { snapshot() }
     // A draft filled in from shared text is the user's to keep or throw away, so leaving it asks first, edited or not.
-    val dirty = snapshot() != initialSnapshot || prefill != null
+    val dirty = snapshot() != initialSnapshot || prefill != null || updatingExisting != null
 
     DiscardChangesGuard(dirty = dirty, saving = saving, isEditing = isEditing, keptMessage = "The transaction stays as it was.")
 
     fun pickDefaultDestination() {
-        toAccountId = finance.activeAccounts.firstOrNull { it.id != accountId }?.id
+        toAccountId = finance.visibleActiveAccounts.firstOrNull { it.id != accountId }?.id
     }
 
     fun setType(next: TransactionType) {
@@ -345,20 +373,152 @@ private fun TransactionEditor(
     suspend fun notADuplicate(draft: FinanceTransaction): Boolean {
         if (isEditing || (prefill == null && !readFromPicture)) return true
         val reference = prefill?.reference ?: pictureReference
-        val match = try {
-            controller.repository.possibleDuplicates(draft.type, draft.amount, draft.occurredAt, draft.payee, reference, limit = 1).firstOrNull()
+        val source = matchSourcePrefill
+        val found = try {
+            ExistingEntryMatch.findMatch(
+                repository = controller.repository,
+                type = draft.type,
+                amount = draft.amount,
+                grossAmount = source?.grossAmount,
+                occurredAt = draft.occurredAt,
+                payee = if (draft.type == TransactionType.Transfer) null else draft.payee,
+                reference = reference,
+                categoryId = draft.categoryId,
+                toAccountId = draft.toAccountId,
+                timeKnown = if (dateTouched) true else source?.timeRead ?: true,
+                allowRecurringWindow = !dateUnset,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         } ?: return true
+        val match = found.transaction
+        if (liveMatch?.id != match.id) liveMatch = match
+        val described = SharedTransactionImport.describe(match, finance.money, LocalDateTime.now(), is24Hour)
+            .replaceFirstChar { it.uppercase() }
+        val message = if (draftPicture != null && match.picture == null) {
+            "$described looks like the same payment, and has no receipt attached. Go back to attach this receipt to it, or save this one as well?"
+        } else {
+            "$described looks like the same payment. Save this one as well?"
+        }
         return overlays.confirm(
             title = "Already recorded?",
-            message = "${SharedTransactionImport.describe(match, finance.money, LocalDateTime.now(), is24Hour).replaceFirstChar { it.uppercase() }} " +
-                "looks like the same payment. Save this one as well?",
+            message = message,
             confirmLabel = "Save anyway",
             cancelLabel = "Go back",
         )
+    }
+
+    /**
+     * Attaches the shared receipt directly to [plan]'s existing transaction (with optional merged note/time when
+     * [pictureOnly] is false), shows an Undo snackbar, and closes the sheet.
+     */
+    fun attachToExistingNow(plan: ExistingEntryPlan, pictureOnly: Boolean) {
+        if (saving) return
+        val draftFile = draftPicture ?: return
+        saving = true
+        formError = null
+        val target = if (pictureOnly) plan.existing else plan.updated
+        scope.launch {
+            try {
+                val undo = controller.saveTransactionUndoably(target, PictureEdit.Attach(draftFile))
+                haptics.success()
+                val label = target.payee?.takeIf { it.isNotBlank() }?.let { " to $it" }.orEmpty()
+                val message = if (plan.isSplit) "Receipt attached to split payment" else "Receipt attached$label"
+                snackbars.offerUndo(message, controller, undo, appScope)
+                onDone(true)
+            } catch (e: FinanceValidationException) {
+                formError = e.message
+            } catch (e: FinanceConflictException) {
+                formError = e.message
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                formError = "Couldn't attach the receipt. Your other data is unchanged."
+            } finally {
+                saving = false
+            }
+        }
+    }
+
+    /** Switches this sheet into editing [plan]'s existing transaction with the receipt and merged updates pre-filled. */
+    fun reviewExisting(plan: ExistingEntryPlan) {
+        if (saving) return
+        haptics.selection()
+        savedNewDraft = NewDraftSnapshot(
+            type = type,
+            typeChosen = typeChosen,
+            amount = amount,
+            payee = payee,
+            note = note,
+            categoryId = categoryId,
+            personId = personId,
+            accountId = accountId,
+            toAccountId = toAccountId,
+            occurredAt = occurredAt,
+            dateUnset = dateUnset,
+            repeat = repeat,
+            tagIds = tagIds,
+            showDetails = showDetails,
+        )
+        activeExisting = plan.existing
+        updatingExisting = plan
+        type = plan.updated.type
+        typeChosen = true
+        amount = minorToInputText(plan.updated.amount, finance.currency.decimals)
+        payee = plan.updated.payee.orEmpty()
+        note = plan.updated.note.orEmpty()
+        categoryId = plan.updated.categoryId
+        personId = plan.updated.personId
+        accountId = plan.updated.accountId
+        toAccountId = plan.updated.toAccountId
+        occurredAt = plan.updated.occurredAt
+        dateUnset = false
+        repeat = null
+        tagIds = plan.updated.tagIds
+        keptPicture = plan.existing.picture
+        showDetails = plan.updated.payee != null || plan.updated.note != null
+        amountError = null
+        typeError = null
+        categoryError = null
+        accountError = null
+        dateError = null
+        formError = null
+        pictureNoteShown = false
+        picturesRead++
+    }
+
+    /** Restores the original new-transaction draft after [reviewExisting]. */
+    fun switchBackToNew() {
+        if (saving) return
+        val back = savedNewDraft ?: return
+        haptics.selection()
+        activeExisting = null
+        updatingExisting = null
+        savedNewDraft = null
+        type = back.type
+        typeChosen = back.typeChosen
+        amount = back.amount
+        payee = back.payee
+        note = back.note
+        categoryId = back.categoryId
+        personId = back.personId
+        accountId = back.accountId
+        toAccountId = back.toAccountId
+        occurredAt = back.occurredAt
+        dateUnset = back.dateUnset
+        repeat = back.repeat
+        tagIds = back.tagIds
+        keptPicture = null
+        showDetails = back.showDetails
+        amountError = null
+        typeError = null
+        categoryError = null
+        accountError = null
+        dateError = null
+        formError = null
+        picturesRead++
     }
 
     fun save() {
@@ -386,31 +546,32 @@ private fun TransactionEditor(
 
         saving = true
         val now = LocalDateTime.now()
+        val lockedExisting = activeExisting?.takeIf { it.financedByAccountId != null }
         val draft = FinanceTransaction(
-            id = existing?.id,
-            type = type,
-            amount = parsed,
-            accountId = accountId!!,
-            toAccountId = if (isTransfer) toAccountId else null,
+            id = activeExisting?.id,
+            type = lockedExisting?.type ?: type,
+            amount = lockedExisting?.amount ?: parsed,
+            accountId = lockedExisting?.accountId ?: accountId!!,
+            toAccountId = if (lockedExisting != null) lockedExisting.toAccountId else if (isTransfer) toAccountId else null,
             categoryId = if (isTransfer) null else categoryId,
             occurredAt = occurredAt,
             payee = if (isTransfer) null else payee,
             note = note,
-            recurringId = existing?.recurringId,
-            createdAt = existing?.createdAt ?: now,
+            recurringId = activeExisting?.recurringId,
+            createdAt = activeExisting?.createdAt ?: now,
             updatedAt = now,
             personId = if (type == TransactionType.Expense) personId else null,
-            picture = existing?.picture,
+            picture = activeExisting?.picture,
             // A transfer has no tags; a tag deleted while the form was open is not one to save.
             tagIds = if (isTransfer) emptySet() else tagIds.filterTo(LinkedHashSet()) { finance.tag(it) != null },
         )
         val pictureEdit = draftPicture?.let { PictureEdit.Attach(it) }
-            ?: if (keptPicture != existing?.picture) PictureEdit.Remove else PictureEdit.Unchanged
+            ?: if (keptPicture != activeExisting?.picture) PictureEdit.Remove else PictureEdit.Unchanged
         scope.launch {
             try {
                 if (!notADuplicate(draft)) return@launch
                 // The end is worked out from the date as it is now, so "after 12 payments" is 12 from the date that is saved.
-                val schedule = repeat?.takeIf { existing?.recurringId == null && !isSplitPart }?.schedule(draft.occurredAt)
+                val schedule = repeat?.takeIf { activeExisting?.recurringId == null && !isSplitPart && !isFinanced }?.schedule(draft.occurredAt)
                 val saved = if (schedule != null) {
                     controller.saveTransactionAndRepeat(draft, schedule, pictureEdit)
                 } else {
@@ -423,9 +584,17 @@ private fun TransactionEditor(
                         ?.let { rule -> reminders?.linkAutomatically(rule) }
                 }
                 val repeating = schedule?.let { " · ${describeRepeat(it).replaceFirstChar { c -> c.lowercase() }}" }.orEmpty()
-                snackbars.show(
-                    if (isEditing) "${saved.type.label} updated$repeating" else "${saved.type.label} of ${finance.money.format(saved.amount)} saved$repeating",
-                )
+                val updating = updatingExisting
+                val message = when {
+                    updating != null && pictureEdit is PictureEdit.Attach && updating.replacesPicture -> "Receipt replaced"
+                    updating != null && pictureEdit is PictureEdit.Attach -> {
+                        val label = saved.payee?.takeIf { it.isNotBlank() }?.let { " to $it" }.orEmpty()
+                        "Receipt attached$label"
+                    }
+                    isEditing -> "${saved.type.label} updated$repeating"
+                    else -> "${saved.type.label} of ${finance.money.format(saved.amount)} saved$repeating"
+                }
+                snackbars.show(message)
                 onDone(true)
             } catch (e: FinanceValidationException) {
                 formError = e.message
@@ -466,30 +635,30 @@ private fun TransactionEditor(
         val parts = if (storedParts != null) {
             storedParts.map { row ->
                 // This part as the form has it now; the others as they are stored.
-                if (row.id == existing?.id) SplitPart(categoryId ?: row.categoryId, parsed ?: row.amount, note.trim().ifEmpty { null }, row.id)
+                if (row.id == activeExisting?.id) SplitPart(categoryId ?: row.categoryId, parsed ?: row.amount, note.trim().ifEmpty { null }, row.id)
                 else SplitPart(row.categoryId, row.amount, row.note, row.id)
             }
         } else {
-            listOf(SplitPart(categoryId, parsed ?: 0L, note.trim().ifEmpty { null }, existing?.id), SplitPart(null, 0L))
+            listOf(SplitPart(categoryId, parsed ?: 0L, note.trim().ifEmpty { null }, activeExisting?.id), SplitPart(null, 0L))
         }
         val payment = FinanceTransaction(
-            id = existing?.id,
+            id = activeExisting?.id,
             type = type,
             amount = parts.sumOf { it.amount },
             accountId = accountId!!,
             categoryId = categoryId,
             occurredAt = occurredAt,
             payee = payee,
-            recurringId = existing?.recurringId,
-            createdAt = existing?.createdAt ?: now,
+            recurringId = activeExisting?.recurringId,
+            createdAt = activeExisting?.createdAt ?: now,
             updatedAt = now,
             personId = if (type == TransactionType.Expense) personId else null,
-            picture = existing?.picture,
+            picture = activeExisting?.picture,
             tagIds = tagIds.filterTo(LinkedHashSet()) { finance.tag(it) != null },
         )
         val group = storedParts?.firstOrNull()?.splitGroup
         val pictureEdit = draftPicture?.let { PictureEdit.Attach(it) }
-            ?: if (keptPicture != existing?.picture) PictureEdit.Remove else PictureEdit.Unchanged
+            ?: if (keptPicture != activeExisting?.picture) PictureEdit.Remove else PictureEdit.Unchanged
         scope.launch {
             val done = overlays.sheet<Boolean> { dismiss -> SplitEditorSheet(payment, group, parts, onDone = dismiss, picture = pictureEdit) }
             if (done == true) onDone(true)
@@ -571,6 +740,10 @@ private fun TransactionEditor(
         applyFill(fill)
         readFromPicture = true
         pictureReference = found.reference
+        if (!isEditing && found.existingMatch != null) {
+            liveMatch = found.existingMatch
+            matchSourcePrefill = found.copy(readText = readText)
+        }
         val summary = fill.summary
         // Why it became a transfer, when the picture made it one, and which of its accounts are the user's to choose.
         val accountNotices = listOfNotNull(
@@ -604,9 +777,9 @@ private fun TransactionEditor(
     /** What [read] says as a payment, read the way a shared picture is; null when it doesn't look like one. */
     suspend fun paymentIn(read: PictureText): SharedTransactionPrefill? {
         val now = LocalDateTime.now()
-        val reading = PaymentAppReceipts.read("", read, finance.currency, now.toLocalDate())
+        val reading = PaymentAppReceipts.readAsync("", read, finance.currency, now.toLocalDate())
         if (reading !is SharedTextReading.Draft) return null
-        return SharedTransactionImport.prefill(reading.draft, read.text, finance, controller.repository, now, walletCards?.cards.orEmpty())
+        return SharedTransactionImport.prefill(reading.draft, read.text, finance.toImportContext(), controller.repository, now, walletCards?.cards.orEmpty())
     }
 
     /**
@@ -688,27 +861,29 @@ private fun TransactionEditor(
     }
 
     val noun = if (typeChosen) type.label.lowercase() else "transaction"
-    val accounts = finance.accounts.filter { !it.archived || it.id == accountId || it.id == toAccountId }
+    val accounts = finance.accounts.filter { (!it.isSubLoan && !it.archived) || it.id == accountId || it.id == toAccountId }
     val categories = finance.categories.filter {
         it.type == CategoryType.forTransaction(type) && (!it.archived || it.id == categoryId)
     }
     // How far this expense would take a credit card past its limit (null when it would not, or it is not a card with one).
     val chosenAccount = finance.account(accountId)
     val liveAmount = parseMinorUnits(amount, finance.currency.decimals)?.takeIf { it > 0 }
-    val overLimitBy = if (type == TransactionType.Expense && liveAmount != null && chosenAccount?.id != null) {
-        creditRoom(chosenAccount.creditLimit, balanceWithout(existing, chosenAccount.id, finance.balanceOf(chosenAccount.id)) - liveAmount)
-            ?.takeIf { it.overLimit }?.let { -it.available }
+    val overLimitBy = if (!isFinanced && type == TransactionType.Expense && liveAmount != null && chosenAccount?.id != null) {
+        creditRoom(
+            chosenAccount.creditLimit,
+            balanceWithout(activeExisting, chosenAccount.id, finance.effectiveCardBalance(chosenAccount.id)) - liveAmount,
+        )?.takeIf { it.overLimit }?.let { -it.available }
     } else {
         null
     }
     // An expense that says it went to one of the user's credit cards is that card's bill: offered as a transfer onto it, so the
     // card's balance comes down and the money isn't spent twice (see `cardBillTarget`).
     val categoryName = finance.category(categoryId)?.name.orEmpty()
-    val billCard = remember(type, typeChosen, payee, note, categoryName, accountId, finance.accounts) {
-        if (!typeChosen || type != TransactionType.Expense) {
+    val billCard = remember(type, typeChosen, isFinanced, payee, note, categoryName, accountId, finance.accounts) {
+        if (!typeChosen || type != TransactionType.Expense || isFinanced) {
             null
         } else {
-            cardBillTarget("$payee $note $categoryName", finance.activeAccounts, paidFrom = accountId) { finance.catalog.resolve(it)?.key }
+            cardBillTarget("$payee $note $categoryName", finance.visibleActiveAccounts, paidFrom = accountId) { finance.catalog.resolve(it)?.key }
         }
     }
 
@@ -757,7 +932,7 @@ private fun TransactionEditor(
             payee = entry.payee
             showDetails = true
         }
-        if (finance.activeAccounts.any { it.id == entry.accountId }) {
+        if (finance.visibleActiveAccounts.any { it.id == entry.accountId }) {
             accountId = entry.accountId
             accountTouched = true
             accountError = null
@@ -771,50 +946,131 @@ private fun TransactionEditor(
     val topOfForm = remember { BringIntoViewRequester() }
     LaunchedEffect(picturesRead) { if (picturesRead > 0) topOfForm.bringIntoView() }
     val reduced = rememberReducedMotion()
+    val existingPlan = remember(
+        isEditing, liveMatch, matchSourcePrefill, draftPicture, finance.visibleActiveAccounts, finance.money, is24Hour,
+    ) {
+        val match = liveMatch?.takeIf { !isEditing } ?: return@remember null
+        val source = matchSourcePrefill ?: return@remember null
+        ExistingEntryMatch.planUpdate(
+            existing = match,
+            prefill = source,
+            hasPicture = draftPicture != null && pictureStore != null,
+            activeAccounts = finance.visibleActiveAccounts,
+            money = finance.money,
+            now = LocalDateTime.now(),
+            is24Hour = is24Hour,
+        ).takeIf { it.hasAction }
+    }
 
     EditorSheet(
         title = "${if (isEditing) "Edit" else "New"} $noun",
         saveLabel = if (isEditing) "Save changes" else "Save $noun",
         onSave = ::save,
         saving = saving,
+        errorText = formError,
         saveColors = ButtonDefaults.buttonColors(containerColor = role.color, contentColor = role.onColor),
     ) {
         // The form's notices sit at its top: a share's, or - in its place - what a picture attached here was read to say,
         // brought into view as it comes, with the top of the form it filled in.
         Column(Modifier.bringIntoViewRequester(topOfForm)) {
-            prefill?.let {
-                RevealVisibility(!pictureNoteShown) {
-                    Column {
-                        SharedDraftNotice(it.notices, fromPicture = it.fromPicture, readText = it.readText)
-                        Spacer(Modifier.height(AppSpacing.lg))
-                    }
+            val updating = updatingExisting
+            if (updating != null) {
+                val attachingNow = draftPicture != null && pictureStore != null
+                val replacingNow = attachingNow && updating.existing.picture != null
+                val keptLabel = when {
+                    updating.existing.type == TransactionType.Transfer && updating.existing.recurringId != null -> "Keeping its recurring link."
+                    updating.existing.type == TransactionType.Transfer -> "Updating the existing transfer."
+                    updating.existing.recurringId != null -> "Keeping its category and recurring link."
+                    else -> "Keeping its category and tags."
                 }
-            }
-            pictureNote?.let { note ->
-                RevealVisibility(pictureNoteShown) {
-                    Column {
-                        SharedDraftNotice(
-                            note.notices,
-                            Modifier.politeLiveRegion(),
-                            readText = note.readText,
-                            title = note.title,
-                            body = note.body,
-                            icon = Icons.Outlined.Image,
+                val updateNotices = buildList {
+                    if (replacingNow) {
+                        add(
+                            ShareNotice(
+                                if (updating.isSplit) {
+                                    "This split payment already has a receipt attached. Saving will replace it on all parts."
+                                } else {
+                                    "This entry already has a receipt attached. Saving will replace it."
+                                },
+                                attention = true,
+                            ),
                         )
-                        Spacer(Modifier.height(AppSpacing.lg))
+                    }
+                    for (change in updating.changes) add(ShareNotice(change))
+                    if (attachingNow && !replacingNow) {
+                        add(ShareNotice("The shared receipt is attached below."))
+                    }
+                }
+                SharedDraftNotice(
+                    notices = updateNotices,
+                    Modifier.politeLiveRegion(),
+                    readText = matchSourcePrefill?.readText,
+                    title = when {
+                        replacingNow -> "Replacing receipt on existing entry"
+                        attachingNow -> "Attaching receipt to existing entry"
+                        else -> "Updating existing entry"
+                    },
+                    body = "$keptLabel Check the details, then tap Save changes.",
+                    icon = if (attachingNow) Icons.Outlined.AttachFile else Icons.Outlined.Edit,
+                    actionLabel = "Save as new instead",
+                    onAction = ::switchBackToNew,
+                )
+                Spacer(Modifier.height(AppSpacing.lg))
+            } else {
+                existingPlan?.let { plan ->
+                    ExistingEntryActionCard(
+                        plan = plan,
+                        money = finance.money,
+                        now = LocalDateTime.now(),
+                        is24Hour = is24Hour,
+                        saving = saving,
+                        onQuickAttach = { attachToExistingNow(plan, pictureOnly = false) },
+                        onAttachPictureOnly = { attachToExistingNow(plan, pictureOnly = true) },
+                        onReviewExisting = { reviewExisting(plan) },
+                        modifier = Modifier.politeLiveRegion(),
+                    )
+                    Spacer(Modifier.height(AppSpacing.md))
+                }
+                prefill?.let {
+                    RevealVisibility(!pictureNoteShown) {
+                        Column {
+                            SharedDraftNotice(it.notices, fromPicture = it.fromPicture, readText = it.readText)
+                            Spacer(Modifier.height(AppSpacing.lg))
+                        }
+                    }
+                }
+                pictureNote?.let { note ->
+                    RevealVisibility(pictureNoteShown) {
+                        Column {
+                            SharedDraftNotice(
+                                note.notices,
+                                Modifier.politeLiveRegion(),
+                                readText = note.readText,
+                                title = note.title,
+                                body = note.body,
+                                icon = Icons.Outlined.Image,
+                            )
+                            Spacer(Modifier.height(AppSpacing.lg))
+                        }
                     }
                 }
             }
-            TransactionTypeSelector(
-                type = if (typeChosen) type else null,
-                onSelect = {
-                    typeChosen = true
-                    typeTouched = true
-                    typeError = null
-                    setType(it)
-                },
-            )
-            FieldError(typeError)
+            if (isFinanced) {
+                FinancedNoticeCard()
+                Spacer(Modifier.height(AppSpacing.md))
+                TransactionTypeTag(type)
+            } else {
+                TransactionTypeSelector(
+                    type = if (typeChosen) type else null,
+                    onSelect = {
+                        typeChosen = true
+                        typeTouched = true
+                        typeError = null
+                        setType(it)
+                    },
+                )
+                FieldError(typeError)
+            }
         }
         RevealVisibility(visible = typeChosen && !isTransfer && frequentShown.isNotEmpty()) {
             Column {
@@ -823,17 +1079,26 @@ private fun TransactionEditor(
             }
         }
         Spacer(Modifier.height(AppSpacing.xxl))
-        HeroAmountField(
-            value = amount,
-            onValueChange = {
-                amount = it
-                amountError = null
-            },
-            currency = finance.currency,
-            accent = role,
-            errorText = amountError,
-            modifier = Modifier.focusRequester(amountFocus),
-        )
+        val lockedAmount = activeExisting?.takeIf { isFinanced }?.amount
+        if (lockedAmount != null) {
+            LockedFinancedAmount(
+                type = type,
+                amount = lockedAmount,
+                money = finance.money,
+            )
+        } else {
+            HeroAmountField(
+                value = amount,
+                onValueChange = {
+                    amount = it
+                    amountError = null
+                },
+                currency = finance.currency,
+                accent = role,
+                errorText = amountError,
+                modifier = Modifier.focusRequester(amountFocus),
+            )
+        }
         Spacer(Modifier.height(AppSpacing.xxl))
         // What changes with the type fades in place rather than snapping.
         AnimatedContent(
@@ -886,7 +1151,9 @@ private fun TransactionEditor(
                         errorText = categoryError,
                     )
                     Spacer(Modifier.height(AppSpacing.lg))
-                    if (accounts.isEmpty()) {
+                    if (isFinanced) {
+                        LockedAccountField(account = chosenAccount)
+                    } else if (accounts.isEmpty()) {
                         Text(
                             "Add an account in Wallet first.",
                             style = MaterialTheme.typography.bodyMedium,
@@ -919,7 +1186,9 @@ private fun TransactionEditor(
                             Spacer(Modifier.height(AppSpacing.md))
                             CardBillSuggestion(card = card, onRecord = { recordAsBillPayment(card) })
                         }
-                        // Who it was spent on: only an expense has someone, so the field comes and goes with the type.
+                    }
+                    // Who it was spent on: only an expense has someone, so the field comes and goes with the type.
+                    if (isFinanced || accounts.isNotEmpty()) {
                         RevealVisibility(visible = type == TransactionType.Expense) {
                             Column {
                                 Spacer(Modifier.height(AppSpacing.lg))
@@ -942,8 +1211,8 @@ private fun TransactionEditor(
         )
         FieldError(dateError)
         Spacer(Modifier.height(AppSpacing.lg))
-        // A part of a split payment is not a payment of its own, so it can't be made to repeat.
-        if (!isSplitPart) RepeatField(repeat = repeat, onChange = { repeat = it }, from = occurredAt, ruleId = existing?.recurringId)
+        // A part of a split payment or an EMI-financed purchase is not a standalone repeating payment.
+        if (!isSplitPart && !isFinanced) RepeatField(repeat = repeat, onChange = { repeat = it }, from = occurredAt, ruleId = activeExisting?.recurringId)
         // Tags label expenses and income; a transfer only moves money between the user's own accounts, so it has no field for them.
         RevealVisibility(visible = !isTransfer) {
             Column {
@@ -951,11 +1220,44 @@ private fun TransactionEditor(
                 TagsField(tagIds = tagIds, onChange = { tagIds = it })
             }
         }
-        // Splitting shares one expense or income between categories; a transfer has no category to share, so it isn't offered.
-        RevealVisibility(visible = !isTransfer && typeChosen) {
+        // Splitting shares one expense or income between categories; transfers and EMI-financed purchases cannot be split here.
+        RevealVisibility(visible = !isTransfer && typeChosen && !isFinanced) {
             Column {
                 Spacer(Modifier.height(AppSpacing.lg))
                 SplitField(parts = splitRows.size.takeIf { isSplitPart && it >= 2 }, onClick = ::openSplit)
+            }
+        }
+        // A new expense can smoothly transition into the bulk-purchase EMI sheet pre-filled with what has been typed so far.
+        RevealVisibility(visible = !isEditing && typeChosen && type == TransactionType.Expense && onPayInEmis != null) {
+            Column {
+                Spacer(Modifier.height(AppSpacing.lg))
+                TonalPickerField(
+                    label = "EMI",
+                    value = "Pay in EMIs",
+                    icon = Icons.Outlined.Payments,
+                    onClick = {
+                        haptics.selection()
+                        val parsedAmount = parseMinorUnits(amount, finance.currency.decimals)?.takeIf { it > 0L }
+                        val picEdit = draftPicture?.let {
+                            pictureHandedOff = true
+                            PictureEdit.Attach(it)
+                        } ?: PictureEdit.Unchanged
+                        onPayInEmis?.invoke(
+                            PurchaseEmiSeed(
+                                fundingAccountId = accountId,
+                                amount = parsedAmount,
+                                categoryId = categoryId,
+                                payee = payee.trim().ifEmpty { null },
+                                note = note.trim().ifEmpty { null },
+                                occurredAt = if (dateUnset) null else occurredAt,
+                                personId = personId,
+                                tagIds = tagIds,
+                                pictureEdit = picEdit,
+                            ),
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
         Spacer(Modifier.height(AppSpacing.md))
@@ -1014,10 +1316,6 @@ private fun TransactionEditor(
                 onReadAgain = ::readPictureAgain,
             )
         }
-        formError?.let {
-            Spacer(Modifier.height(AppSpacing.lg))
-            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-        }
     }
 
     if (viewingPicture) {
@@ -1063,6 +1361,24 @@ private fun balanceWithout(existing: FinanceTransaction?, accountId: Long, balan
 /** What reading a picture again came to: the text read off it (null when none was), and what it says as a payment. */
 private class PictureReading(val text: String?, val found: SharedTransactionPrefill?)
 
+/** Snapshot of the new-transaction draft taken before switching the sheet to update a matched existing entry. */
+private class NewDraftSnapshot(
+    val type: TransactionType,
+    val typeChosen: Boolean,
+    val amount: String,
+    val payee: String,
+    val note: String,
+    val categoryId: Long?,
+    val personId: Long?,
+    val accountId: Long?,
+    val toAccountId: Long?,
+    val occurredAt: LocalDateTime,
+    val dateUnset: Boolean,
+    val repeat: RepeatPlan?,
+    val tagIds: Set<Long>,
+    val showDetails: Boolean,
+)
+
 /**
  * Said under the account of an expense that looks like a credit card's bill being paid: recorded as an expense, the card
  * keeps showing the bill as owed and the money counts as spent twice. One tap makes it a transfer onto the card instead.
@@ -1090,5 +1406,100 @@ private fun CardBillSuggestion(card: Account, onRecord: () -> Unit) {
             )
         }
         TextButton(onClick = onRecord, modifier = Modifier.align(Alignment.End)) { Text("Record as card payment") }
+    }
+}
+
+/** Calm banner shown when editing an expense that is financed by an EMI plan. */
+@Composable
+private fun FinancedNoticeCard() {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AppRadius.rLg)
+            .background(scheme.secondaryContainer)
+            .padding(AppSpacing.lg)
+            .semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(
+            Icons.Outlined.Payments,
+            contentDescription = null,
+            tint = scheme.onSecondaryContainer,
+            modifier = Modifier.padding(top = AppSpacing.xxs).size(AppIconSizes.md),
+        )
+        Spacer(Modifier.width(AppSpacing.md))
+        Text(
+            "This purchase is on an EMI plan — edit its notes, tags, category, or receipt here, or manage EMIs on the EMI page.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = scheme.onSecondaryContainer,
+        )
+    }
+}
+
+/** Non-editable amount header for an EMI-financed purchase whose principal is tracked by its sub-loan. */
+@Composable
+private fun LockedFinancedAmount(
+    type: TransactionType,
+    amount: Long,
+    money: com.example.normpix.finance.domain.MoneyFormatter,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AppSpacing.lg, vertical = AppSpacing.md)
+            .semantics(mergeDescendants = true) {},
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            "Amount · locked on EMI",
+            style = MaterialTheme.typography.labelLarge,
+            color = scheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(AppSpacing.xs))
+        HeroTransactionAmount(type = type, amount = amount, money = money)
+    }
+}
+
+/** Non-editable account row shown while editing an EMI-financed purchase. */
+@Composable
+private fun LockedAccountField(account: Account?) {
+    val scheme = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .clip(TonalFieldShape)
+            .background(scheme.surfaceContainerHighest)
+            .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
+            .semantics(mergeDescendants = true) {},
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (account != null) {
+                AccountBadge(account, size = AppSpacing.x4l)
+            } else {
+                IconBadge(Icons.Outlined.CreditCard)
+            }
+            Spacer(Modifier.width(AppSpacing.md))
+            Column(Modifier.weight(1f)) {
+                Text("Paid from", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant, maxLines = 1)
+                Text(
+                    account?.name ?: "Unknown account",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "Locked while on an EMI plan",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }

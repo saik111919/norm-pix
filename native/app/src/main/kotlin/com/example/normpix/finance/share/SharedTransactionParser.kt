@@ -1,6 +1,7 @@
 package com.example.normpix.finance.share
 
 import com.example.normpix.finance.domain.CurrencySpec
+import com.example.normpix.finance.domain.MoneyFormatter
 import com.example.normpix.finance.domain.TransactionType
 import com.example.normpix.finance.domain.parseMinorUnits
 import java.time.DateTimeException
@@ -77,11 +78,14 @@ data class ParsedTransactionDraft(
     val otherAccountText: String? = null,
     /** The other side's account numbers, as the message shows them partly hidden: one of the user's own, in a self transfer. */
     val otherMaskedNumbers: List<MaskedNumber> = emptyList(),
+    /** Redeemed as part of this payment. Excluded from the debit, kept in the editable note. */
+    val rewardUsage: RewardUsage? = null,
 ) {
     /** A short description for the note: the payer's message, what kind of entry this is, and its reference. Null when there is nothing to say. */
     val note: String?
         get() = listOfNotNull(
             message,
+            rewardUsage?.describe(MoneyFormatter(CurrencySpec.INR)),
             when (kind) {
                 SharedKind.Refund -> "Refund"
                 SharedKind.Reversal -> "Reversal"
@@ -161,8 +165,10 @@ object SharedTransactionParser {
     ): SharedTextReading {
         if (raw == null || raw.isBlank()) return SharedTextReading.Empty
         if (raw.length > MAX_LENGTH) return SharedTextReading.TooLong
-        val text = normalize(raw).trim()
-        if (text.isEmpty()) return SharedTextReading.Empty
+        val normalized = normalize(raw).trim()
+        if (normalized.isEmpty()) return SharedTextReading.Empty
+        val funding = ReceiptFunding.read(normalized, ledger)
+        val text = funding?.paymentText(normalized) ?: normalized
 
         val all = amountCandidates(text, ledger.decimals)
         // The bank's footer ("Not you? Call 1800..., SMS BLOCK to 9215...") only ever follows the transaction itself.
@@ -170,8 +176,10 @@ object SharedTransactionParser {
         val candidates = all.filter { it.start < body.length }
         val words = chooseAmount(body, candidates, ledger)
         // A payment app that prints the amount no larger than its other text has no headline: then it is the figure alone on a line.
-        val printed = headlineAmount(headline, ledger.decimals)
-            ?: if (movementCue.containsMatchIn(body)) figureAmount(body, ledger.decimals) else null
+        val printed = if (words.amount == null && words.foreign == null) {
+            headlineAmount(if (funding == null) headline else funding.paymentHeadline(headline), ledger.decimals)
+                ?: if (movementCue.containsMatchIn(body)) figureAmount(body, ledger.decimals) else null
+        } else null
         // The printed figure settles it only where the words don't: no amount, or several of which it is one.
         val figures = if (words.amount == null && words.foreign == null && printed != null && (words.ambiguous.isEmpty() || printed in words.ambiguous)) {
             AmountChoice(printed, emptyList(), null, null)
@@ -180,7 +188,7 @@ object SharedTransactionParser {
         }
         // A receipt that also spells its amount out ("Rupees Seventy Four Only") has it twice, in two shapes.
         val choice = withSpelledAmount(figures, AmountWords.find(body.lines(), ledger.decimals))
-        val reference = reference(body) ?: reference(text)
+        val reference = reference(body) ?: if (body.length != text.length) reference(text) else null
         if (candidates.isEmpty() && printed == null && reference == null && !movementCue.containsMatchIn(body)) {
             return SharedTextReading.NotATransaction
         }
@@ -214,26 +222,25 @@ object SharedTransactionParser {
         val when_ = dateIn(body, today)
         val sides = accountSides(body, type)
         val masks = sides.own
-        return SharedTextReading.Draft(
-            ParsedTransactionDraft(
-                amount = choice.amount,
-                ambiguousAmounts = choice.ambiguous,
-                foreignCurrency = choice.foreign,
-                type = type,
-                kind = kind,
-                status = status,
-                counterparty = counterparty(body, type),
-                date = when_.date,
-                time = when_.time,
-                dateUnreadable = when_.unreadable,
-                reference = reference,
-                instrument = instrument(body, masks),
-                maskedNumbers = masks,
-                selfTransfer = SelfTransferCue.Words.takeIf { SelfTransferWords.saidIn(body) },
-                otherAccountText = sides.otherText,
-                otherMaskedNumbers = sides.other,
-            ),
+        val draft = ParsedTransactionDraft(
+            amount = choice.amount,
+            ambiguousAmounts = choice.ambiguous,
+            foreignCurrency = choice.foreign,
+            type = type,
+            kind = kind,
+            status = status,
+            counterparty = counterparty(body, type),
+            date = when_.date,
+            time = when_.time,
+            dateUnreadable = when_.unreadable,
+            reference = reference,
+            instrument = instrument(body, masks),
+            maskedNumbers = masks,
+            selfTransfer = SelfTransferCue.Words.takeIf { SelfTransferWords.saidIn(body) },
+            otherAccountText = sides.otherText,
+            otherMaskedNumbers = sides.other,
         )
+        return SharedTextReading.Draft(funding?.applyTo(draft) ?: draft)
     }
 
     // ------------------------------------------------------------------ text
@@ -276,7 +283,7 @@ object SharedTransactionParser {
         RegexOption.IGNORE_CASE,
     )
 
-    private fun footerStart(text: String, after: Int): Int =
+    internal fun footerStart(text: String, after: Int): Int =
         footerCue.findAll(text).firstOrNull { it.range.first > after }?.range?.first ?: text.length
 
     // --------------------------------------------------------------- amounts
@@ -293,7 +300,7 @@ object SharedTransactionParser {
     )
 
     /** "debited by 250.0" (SBI writes no currency at all): the verb is the evidence. */
-    private val verbAmount = Regex("""\b(?:debited|credited)\s+(?:by|for|with)\s+($NUMBER)(?![\d%])""", RegexOption.IGNORE_CASE)
+    internal val verbAmount = Regex("""\b(?:debited|credited)\s+(?:by|for|with)\s+($NUMBER)(?![\d%])""", RegexOption.IGNORE_CASE)
 
     /** The currency a mark stands for, and the ledger currencies it fits ("Rs" is a rupee of India, Sri Lanka or Nepal). */
     private class Mark(val label: String, val ledgers: Set<String>)
@@ -330,10 +337,10 @@ object SharedTransactionParser {
     private val dueCue = Regex("""\bdue\b(?!\s+to\b)|\boutstanding\b|\bmin(?:imum)?\.?\s+(?:amt|amount)\b""", RegexOption.IGNORE_CASE)
     private val feeCue = Regex("""\b(?:fee|fees|charges?|gst|tax|surcharge)\b""", RegexOption.IGNORE_CASE)
     private val rewardBefore = Regex(
-        """\b(?:cashback|rewards?|points|won|earned|discount|saved|savings|offer)\b""",
+        """\b(?:cash[ -]?back|rewards?|points|coins|won|earned|discount|saved|savings(?!\s+(?:a/?c|account)\b)|offer)\b""",
         RegexOption.IGNORE_CASE,
     )
-    private val rewardAfter = Regex("""^\s*(?:cashback|off\b|discount|reward)""", RegexOption.IGNORE_CASE)
+    private val rewardAfter = Regex("""^\s*(?:(?:of|in|from|via|using|with)\s+)?(?:cash[ -]?back|off|discount|rewards?|points?|coins?)\b""", RegexOption.IGNORE_CASE)
 
     private fun roleAt(text: String, start: Int, end: Int): Role {
         val before = clauseBefore(text, start, 24)
@@ -342,7 +349,7 @@ object SharedTransactionParser {
             limitCue.containsMatchIn(before) -> Role.Limit
             dueCue.containsMatchIn(before) -> Role.Due
             feeCue.containsMatchIn(before) -> Role.Fee
-            rewardBefore.containsMatchIn(before) || rewardAfter.containsMatchIn(clauseAfter(text, end, 12)) -> Role.Reward
+            rewardBefore.containsMatchIn(before) || rewardAfter.containsMatchIn(clauseAfter(text, end, 28)) -> Role.Reward
             else -> Role.Movement
         }
     }
@@ -374,7 +381,7 @@ object SharedTransactionParser {
      * A number token as minor units, or null when it isn't written like money: grouping commas in the wrong places
      * ("1,2,3"), more than two decimals ("250.123"), or zero.
      */
-    private fun toMinor(token: String, decimals: Int): Long? {
+    internal fun toMinor(token: String, decimals: Int): Long? {
         val t = token.trimEnd(',')
         if (t.count { it == '.' } > 1 || t.contains(",,") || t.contains(",.")) return null
         val whole = t.substringBefore('.')
@@ -551,7 +558,10 @@ object SharedTransactionParser {
      */
     private fun headerDirection(text: String): TransactionType? {
         val to = headerTo.findAll(text).any { cleanName(it.groupValues[1]) != null }
-        val from = headerFrom.findAll(text).any { cleanName(it.groupValues[1]) != null }
+        val from = headerFrom.findAll(text).any {
+            val name = it.groupValues[1]
+            cleanName(name) != null && !bankWithAmount.containsMatchIn(name)
+        }
         return when {
             to && !from -> TransactionType.Expense
             from && !to -> TransactionType.Income
@@ -559,10 +569,11 @@ object SharedTransactionParser {
         }
     }
 
+    private val bankWithAmount = Regex("""(?i)\bbank\b.*(?:₹|rs\.?|inr)\s*\d""")
     private val refundCue = Regex("""\brefund(?:ed|s)?\b""", RegexOption.IGNORE_CASE)
     private val reversalCue = Regex("""\brevers(?:ed|al)\b|\bcredited\s+back\b""", RegexOption.IGNORE_CASE)
     private val failCue = Regex(
-        """\b(?:failed|failure|declined|unsuccessful|not\s+successful|rejected|could\s+not\s+be\s+(?:processed|completed)|""" +
+        """\b(?:failed|failure|declined|cancell?ed|unsuccessful|not\s+successful|rejected|could\s+not\s+be\s+(?:processed|completed)|""" +
             """was\s+not\s+completed)\b|विफल""",
         RegexOption.IGNORE_CASE,
     )
@@ -629,12 +640,14 @@ object SharedTransactionParser {
 
     /** [raw] as a payee's or sender's name, tidied; null when it can't be one (see [notAName]). */
     internal fun cleanName(raw: String): String? {
-        val name = raw.trim().trim('.', ',', '-', ':', '*', '\'', '"', '/').replace(Regex("""\s+"""), " ").trim()
+        val name = raw.trim().trim('.', ',', '-', ':', '*', '\'', '"', '/').replace(nameSpaces, " ").trim()
         if (name.length < 2 || name.length > MAX_NAME) return null
         if (name.first().isDigit() || name.none { it.isLetter() }) return null
         if (notAName.containsMatchIn(name)) return null
         return name
     }
+
+    private val nameSpaces = Regex("""\s+""")
 
     /** "Paid to" / "Received from" alone on a line (PhonePe): the name is below it, past the status and the time. */
     private val headingTo = Regex("""(?im)^[ \t]*(?:paid[ \t]+|sent[ \t]+)?to[ \t]*:?[ \t]*$""")

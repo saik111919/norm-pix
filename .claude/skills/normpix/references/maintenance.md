@@ -21,14 +21,14 @@ When a fact drifts: fix the prose that mentions it **first**, then change the va
 nothing needed changing.
 
 <!-- facts:begin -->
-verified_commit=aab1dcca
-verified_date=2026-12-09
-versionName=1.6.0
-finance_db_version=18
+verified_commit=ebea69d8
+verified_date=2026-12-26
+versionName=1.7.0
+finance_db_version=19
 reminders_db_version=2
-finance_backup_format=8
-app_backup_version=1
-cards_file_version=2
+finance_backup_format=9
+app_backup_version=2
+cards_file_version=3
 min_sdk=26
 target_sdk=35
 compile_sdk=37
@@ -111,6 +111,7 @@ AppearanceSection
 SettingsCatalog
 SettingsEntry
 AppPrefsState
+collectPreference
 exportAll
 BACKUP_EXCLUDED
 PageAnimationType
@@ -256,6 +257,8 @@ PassesController
 MlKitPassCodeReader
 PassFormSheet
 likelyFormatOf
+ExistingEntryMatch
+ExistingEntryActionCard
 <!-- symbols:end -->
 
 ## 2. What to update when

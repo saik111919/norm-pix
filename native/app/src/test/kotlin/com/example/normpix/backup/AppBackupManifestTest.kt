@@ -29,7 +29,7 @@ class AppBackupManifestTest {
         assertEquals("1.4.0", read.appVersion)
         assertEquals("2026-10-19T09:30:00", read.exportedAt)
         assertEquals(listOf("finance", "reminders"), read.contents)
-        assertEquals(AppBackupManifest.VERSION, read.version)
+        assertEquals(AppBackupManifest.LEGACY_VERSION, read.version)
     }
 
     @Test
@@ -47,12 +47,12 @@ class AppBackupManifestTest {
         assertEquals(AppBackupManifest.Read.Invalid, AppBackupManifest.decode("""{"format":"normpix-cards","version":1}"""))
         assertEquals(AppBackupManifest.Read.Invalid, AppBackupManifest.decode("""{"format":"normpix-app-backup","version":"1"}"""))
         assertEquals(AppBackupManifest.Read.Invalid, AppBackupManifest.decode("nonsense"))
-        assertEquals(AppBackupManifest.Read.Newer, AppBackupManifest.decode("""{"format":"normpix-app-backup","version":2}"""))
+        assertEquals(AppBackupManifest.Read.Newer, AppBackupManifest.decode("""{"format":"normpix-app-backup","version":${AppBackupManifest.VERSION + 1}}"""))
     }
 
     @Test
     fun `every part has its own name in the manifest`() {
         assertEquals(BackupPart.entries.size, BackupPart.entries.map { it.key }.toSet().size)
-        assertEquals(listOf("finance", "settings", "reminders", "profile", "font", "cards"), BackupPart.entries.map { it.key })
+        assertEquals(listOf("finance", "settings", "reminders", "profile", "font", "cards", "vault"), BackupPart.entries.map { it.key })
     }
 }

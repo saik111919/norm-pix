@@ -54,7 +54,7 @@ internal object GooglePayReceipt : PaymentAppReceipt {
         """(?i)\bpayment\s+of\s+(.+?)\s+(completed|successful|received|failed|declined|pending|processing|is\s+pending)\b""",
     )
     private val statusWord = Regex(
-        """(?i)^\W*(completed|successful|success|transferred|failed|declined|cancell?ed|expired|pending|processing|in\s+progress)\W*$""",
+        """(?i)^\W*(completed|successful|success|transferred|failed|declined|cancell?ed|expired|unsuccessful|rejected|pending|processing|in\s+progress)\W*$""",
     )
 
     /** "HDFC Bank 3588": a bank's name, then its account's last digits - and, beside them, the card's expand arrow, read as a letter or a sign. */
@@ -167,7 +167,7 @@ internal object GooglePayReceipt : PaymentAppReceipt {
             ambiguousAmounts = amount.ambiguous,
             type = type,
             kind = kindOf(type),
-            status = statusOf(rows, rows.getOrNull(sentenceAt)?.text),
+            status = paymentStatus(rows, rows.getOrNull(sentenceAt)?.text),
             counterparty = party,
             date = date.date,
             time = date.time,
@@ -182,16 +182,12 @@ internal object GooglePayReceipt : PaymentAppReceipt {
         )
     }
 
-    private fun statusOf(rows: List<ReceiptRow>, sentenceRow: String?): SharedStatus {
+    private fun paymentStatus(rows: List<ReceiptRow>, sentenceRow: String?): SharedStatus {
         val word = rows.firstNotNullOfOrNull { statusWord.matchEntire(it.text)?.groupValues?.get(1) }
             ?: sentenceRow?.let { sentence.find(it)?.groupValues?.get(2) }
             ?: return SharedStatus.Unknown
         val w = word.lowercase()
-        return when {
-            w.startsWith("fail") || w == "declined" || w.startsWith("cancel") || w == "expired" -> SharedStatus.Failed
-            w == "pending" || w == "processing" || w.startsWith("in") || w.startsWith("is") -> SharedStatus.Pending
-            else -> SharedStatus.Completed
-        }
+        return statusOf(w.removePrefix("is "))
     }
 
     /** The UPI transaction id - the bank's reference - beside its label or below it; Google's own id only when there is none. */

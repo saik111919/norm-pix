@@ -9,10 +9,12 @@ import com.example.normpix.finance.data.trimmedForBackup
 import com.example.normpix.reminders.ReminderBackupCodec
 import com.example.normpix.settings.CustomFont
 import com.example.normpix.settings.ProfilePhotos
+import com.example.normpix.wallet.vault.isVaultMediaName
 import java.io.File
 import java.io.OutputStream
 import java.time.LocalDateTime
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 /** The preferences that make up the profile: a name, an emoji and a photo. They are restored with [BackupPart.Profile], not with the settings. */
@@ -50,13 +52,23 @@ class AppBackupExporter(private val context: Context, private val container: App
         val hasPhoto: Boolean,
         val hasFont: Boolean,
         val hasCards: Boolean,
+        val hasVaultMedia: Boolean = false,
     ) {
         /** The names of the pictures the transactions in the backup have. */
         val pictureNames: List<String> get() = snapshot.transactions.mapNotNull { it.picture }
     }
 
-    /** Reads it all, as of [now]. [cardsFile] is the saved cards as a locked cards file, or null to leave them out. */
-    suspend fun gather(now: LocalDateTime, cardsFile: String?): Source {
+    /**
+     * Reads it all, as of [now]. [cardsFile] is the saved cards as a locked cards file, or null to leave them out.
+     * When [vaultMediaNames] is non-empty and [vaultLocker] is provided, streams encrypted ID photos & scans into
+     * `app/vault.locked` and emits manifest version 2; otherwise emits manifest version 1 for backward compatibility.
+     */
+    suspend fun gather(
+        now: LocalDateTime,
+        cardsFile: String?,
+        vaultMediaNames: List<String> = emptyList(),
+        vaultLocker: LockedFile.Locker? = null,
+    ): Source {
         // Without the app's own default categories that nothing uses, as in a finance backup (see trimmedForBackup).
         val snapshot = container.finance.repository.snapshot().trimmedForBackup()
         val settings = container.preferences.exportAll()
@@ -65,6 +77,8 @@ class AppBackupExporter(private val context: Context, private val container: App
         val photo = ProfilePhotos(context).file(container.preferences.state.value.profilePhoto)
             ?.takeIf { it.length() <= AppBackupArchive.MAX_PHOTO_BYTES }
         val fonts = withContext(Dispatchers.IO) { fontFiles() }
+        val cleanVaultMedia = vaultMediaNames.filter(::isVaultMediaName).distinct()
+        val includeVault = cleanVaultMedia.isNotEmpty() && vaultLocker != null
         val contents = buildList {
             add(BackupPart.Finance)
             add(BackupPart.Settings)
@@ -72,8 +86,19 @@ class AppBackupExporter(private val context: Context, private val container: App
             if (photo != null || settings.keys.any { it in PROFILE_KEYS }) add(BackupPart.Profile)
             if (fonts.isNotEmpty()) add(BackupPart.Font)
             if (cardsFile != null) add(BackupPart.Cards)
+            if (includeVault) add(BackupPart.Vault)
         }
-        val manifest = AppBackupManifest(BuildConfig.VERSION_NAME, now.toString(), contents.map { it.key })
+        val manifestVersion = if (includeVault) AppBackupManifest.VERSION else AppBackupManifest.LEGACY_VERSION
+        val manifest = AppBackupManifest(BuildConfig.VERSION_NAME, now.toString(), contents.map { it.key }, version = manifestVersion)
+        val vaultWriter: ((OutputStream) -> Unit)? = if (cleanVaultMedia.isNotEmpty() && vaultLocker != null) {
+            { out ->
+                VaultMediaArchive.writeLocked(out, vaultLocker, cleanVaultMedia) { name ->
+                    runBlocking { container.identities.media.readBytes(name) }
+                }
+            }
+        } else {
+            null
+        }
         val parts = AppBackupArchive.Parts(
             manifest = manifest,
             settings = SettingsBackupCodec.encode(settings),
@@ -81,6 +106,7 @@ class AppBackupExporter(private val context: Context, private val container: App
             profilePhotos = listOfNotNull(photo),
             fonts = fonts,
             cards = cardsFile,
+            vaultWriter = vaultWriter,
         )
         return Source(
             snapshot = snapshot,
@@ -91,6 +117,7 @@ class AppBackupExporter(private val context: Context, private val container: App
             hasPhoto = photo != null,
             hasFont = fonts.isNotEmpty(),
             hasCards = cardsFile != null,
+            hasVaultMedia = includeVault,
         )
     }
 

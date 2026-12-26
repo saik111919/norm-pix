@@ -19,6 +19,12 @@ enum class PlansAndTransactionsTab(val label: String) {
     Plans("Plans"),
 }
 
+/** The two views inside Wallet. */
+enum class WalletTab(val label: String) {
+    Money("Money"),
+    PassesAndIds("Passes & IDs"),
+}
+
 /** The sections inside Plans. */
 enum class PlanSection(val label: String) {
     Budgets("Budgets"),
@@ -117,6 +123,12 @@ interface AppNavigator {
 
     /** Switches the shell to Plans & Transactions, showing Plans at [section] (or the last one shown). */
     fun openPlans(section: PlanSection? = null)
+
+    /** Switches the shell to Wallet (Money tab). */
+    fun openWallet() = go(AppDestination.Wallet)
+
+    /** Switches the shell to Wallet, showing the Passes & IDs tab. */
+    fun openWalletPasses() = openWallet()
 }
 
 val LocalNavigator = staticCompositionLocalOf<AppNavigator> { error("No AppNavigator provided") }

@@ -273,9 +273,12 @@ class LoanMigrationTest {
             val db = upgraded.writableDatabase
             // Opened at this release's version (14 when loans came; later steps, such as version 15's tags, run on after it).
             assertEquals(FinanceDatabase.VERSION, db.version, "opened at the current version")
+            val v19Columns = setOf("loan_parent_account_id", "loan_tax_bp", "loan_category_id", "financed_by_account_id")
             for (table in tables) {
-                // (Version 17 added the split group column to transactions, empty on every row: set aside with the loan columns.)
-                assertEquals(before.getValue(table), db.rows(table, skip = loanColumns + "split_group"), "$table is exactly as it was")
+                // (Version 17 added split_group; version 19 added sub-loan and financed_by_account_id columns; onOpen records brand_icons_migrated in meta.)
+                val actual = db.rows(table, skip = loanColumns + "split_group" + v19Columns)
+                    .let { rows -> if (table == "meta") rows.filterNot { it["key"] == "brand_icons_migrated" } else rows }
+                assertEquals(before.getValue(table), actual, "$table is exactly as it was")
             }
             // The five columns are there, and empty for every account.
             val columns = columnsOf(db, "accounts")
@@ -283,8 +286,8 @@ class LoanMigrationTest {
             val accounts = db.rows("accounts")
             assertEquals(3, accounts.size)
             for (row in accounts) for (column in loanColumns) assertNull(row[column], "${row["name"]}: $column is empty")
-            // Nothing else was added to the accounts table, and no other table changed shape.
-            assertEquals(15 + 5, columns.size)
+            // Nothing else was added beyond the five v14 loan columns and three v19 sub-loan columns.
+            assertEquals(15 + 5 + 3, columns.size)
         } finally {
             upgraded.close()
         }
@@ -369,7 +372,7 @@ class LoanMigrationTest {
             assertEquals(FinanceDatabase.VERSION, db.version)
             val columns = columnsOf(db, "accounts")
             for (column in loanColumns) assertTrue(column in columns, "$column is in the new schema")
-            assertEquals(20, columns.size)
+            assertEquals(23, columns.size)
             // The seeded Cash account is no loan.
             db.rawQuery("SELECT loan_principal, loan_start FROM accounts", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())

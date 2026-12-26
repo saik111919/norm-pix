@@ -15,8 +15,12 @@ import com.example.normpix.finance.domain.CategoryTotal
 import com.example.normpix.finance.domain.CategoryType
 import com.example.normpix.finance.domain.EMOJI_ICON_PREFIX
 import com.example.normpix.finance.domain.emojiOf
+import com.example.normpix.finance.domain.comparisonRange
 import com.example.normpix.finance.domain.foldIntoParents
 import com.example.normpix.finance.domain.isPictureName
+import com.example.normpix.finance.domain.parentMap
+import com.example.normpix.finance.domain.rollUpToParents
+import com.example.normpix.finance.domain.upcomingOccurrences
 import com.example.normpix.finance.domain.CurrencySpec
 import com.example.normpix.finance.domain.CustomBank
 import com.example.normpix.finance.domain.DailyTotal
@@ -31,10 +35,12 @@ import com.example.normpix.finance.domain.NUMBER_ENDING_LENGTH
 import com.example.normpix.finance.domain.NUMBER_START_LENGTH
 import com.example.normpix.finance.domain.LedgerIssues
 import com.example.normpix.finance.domain.LoanEmi
+import com.example.normpix.finance.domain.LoanTerms
 import com.example.normpix.finance.domain.MonthKey
 import com.example.normpix.finance.domain.MonthTotals
 import com.example.normpix.finance.domain.PeopleSpending
 import com.example.normpix.finance.domain.PeriodSummary
+import com.example.normpix.finance.domain.SpendingMode
 import com.example.normpix.finance.domain.StatementFigures
 import com.example.normpix.finance.domain.previousOnDay
 import com.example.normpix.finance.domain.Person
@@ -80,7 +86,6 @@ import com.example.normpix.finance.domain.settledBy
 import com.example.normpix.finance.domain.splitFault
 import com.example.normpix.finance.domain.startOfDay
 import com.example.normpix.finance.domain.withoutBrokenSplits
-import com.example.normpix.wallet.BankLogoResolver
 import com.example.normpix.storage.insert
 import com.example.normpix.storage.insertOrThrow
 import com.example.normpix.storage.query
@@ -91,6 +96,7 @@ import com.example.normpix.storage.update
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineDispatcher
@@ -154,6 +160,58 @@ class BudgetHistoryEntry(val overview: BudgetOverview) {
     val month: MonthKey get() = overview.month
     val status: BudgetStatus get() = overview.headline!!
 }
+
+/** All reference data needed by [com.example.normpix.finance.ui.FinanceController] read in a single database pass. */
+class FinanceReferenceData(
+    val accounts: List<Account>,
+    val categories: List<Category>,
+    val asOf: LocalDateTime,
+    val balances: Map<Long, Long>,
+    val upcomingCount: Int,
+    val defaultAccountId: Long?,
+    val currencyCode: String,
+    val customBanks: List<CustomBank>,
+    val people: List<Person>,
+    val tags: List<Tag>,
+    val goals: List<SavingsGoal>,
+    val debts: List<DebtEntry>,
+)
+
+/** Everything Home reads from the ledger, fetched in one database pass without redundant category/total queries. */
+class HomeSnapshot(
+    val month: MonthKey,
+    val summary: PeriodSummary,
+    val previous: PeriodSummary,
+    val recent: List<FinanceTransaction>,
+    val topSpending: List<CategoryTotal>,
+    val previousSpending: Map<Long, Long>,
+    val budgets: BudgetOverview,
+    val upcoming: List<Pair<LocalDateTime, RecurringRule>>,
+)
+
+/** Everything Insights reads from the ledger for a period, fetched in one database pass. */
+class InsightsSnapshot(
+    val summary: PeriodSummary,
+    val previous: PeriodSummary,
+    val previousExpenses: List<CategoryTotal>,
+    val expenses: List<CategoryTotal>,
+    val income: List<CategoryTotal>,
+    val daily: List<DailyTotal>,
+    val previousDaily: List<DailyTotal>,
+    val trend: List<MonthTotals>,
+    val hasAnyData: Boolean,
+    val people: PeopleSpending,
+    val hasFinancedPurchases: Boolean = false,
+)
+
+/** One screen load of [com.example.normpix.finance.ui.TransactionHistory], fetched in one database pass. */
+class HistoryPageSnapshot(
+    val page: TransactionPage,
+    val summary: PeriodSummary,
+    val upcoming: List<FinanceTransaction>,
+    val upcomingSummary: PeriodSummary,
+    val hasAnyData: Boolean,
+)
 
 /** How far either side of an EMI's day a payment made by hand is looked for: wide enough for [emiCovered]'s half a month. */
 private const val HAND_PAID_WINDOW_DAYS = 16L
@@ -237,10 +295,11 @@ class FinanceRepository(
 
     // ------------------------------------------------------------ accounts
 
-    suspend fun accounts(): List<Account> = io {
+    suspend fun accounts(): List<Account> = io { readAccounts() }
+
+    private fun SupportSQLiteDatabase.readAccounts(): List<Account> =
         query(FinanceDatabase.ACCOUNTS, null, null, null, null, null, "archived ASC, sort_order ASC, id ASC")
             .map(FinanceRows::toAccount)
-    }
 
     suspend fun saveAccount(account: Account): Account = io {
         val name = account.name.trim()
@@ -289,6 +348,15 @@ class FinanceRepository(
         if (account.kind == AccountKind.Loan && account.loan == null) {
             throw FinanceValidationException("Enter what you borrowed, the interest and the EMI.")
         }
+        account.loan?.parentAccountId?.let { parentId ->
+            if (parentId == account.id) throw FinanceValidationException("An EMI can't belong to itself.")
+            val parent = readAccount(parentId) ?: throw FinanceValidationException("Choose an account to pay this EMI from.")
+            if (parent.isLoan) throw FinanceValidationException("An EMI can't be nested under another loan.")
+        }
+        account.loan?.categoryId?.let { catId ->
+            val cat = readCategory(catId) ?: throw FinanceValidationException("Choose a category for this EMI.")
+            if (cat.type != CategoryType.Expense) throw FinanceValidationException("Choose an expense category for this EMI.")
+        }
         val toSave = account.copy(
             name = name,
             bankKey = bankKey,
@@ -306,7 +374,14 @@ class FinanceRepository(
         } else {
             val before = readAccount(account.id)
             update(FinanceDatabase.ACCOUNTS, FinanceRows.account(toSave), "id = ?", arrayOf(account.id.toString()))
-            followNewEmi(before?.loan?.emi, toSave)
+            if (before?.loan != null && toSave.loan == null) {
+                // Turning off "This is a loan" must also stop its active auto-EMI rule so it doesn't run as a plain transfer.
+                activeEmiRule(account.id)?.id?.let { ruleId ->
+                    delete(FinanceDatabase.RECURRING_RULES, "id = ?", arrayOf(ruleId.toString()))
+                }
+            } else {
+                followNewEmi(before?.loan?.emi, toSave)
+            }
             toSave
         }
     }
@@ -357,14 +432,21 @@ class FinanceRepository(
         val rules = scalarLong(
             "SELECT COUNT(*) FROM ${FinanceDatabase.RECURRING_RULES} WHERE account_id = $id OR to_account_id = $id",
         ) ?: 0
-        if (tx > 0 || rules > 0) {
+        val childEmis = scalarLong(
+            "SELECT COUNT(*) FROM ${FinanceDatabase.ACCOUNTS} WHERE loan_parent_account_id = $id",
+        ) ?: 0
+        if (tx > 0 || rules > 0 || childEmis > 0) {
             throw FinanceConflictException(
-                if (tx > 0) {
-                    "This account has ${count(tx, "transaction")}. Archive it " +
-                        "instead to hide it while keeping your history."
-                } else {
-                    "This account is used by ${count(rules, "recurring payment")}. " +
-                        "Delete or change those first, or archive the account."
+                when {
+                    tx > 0 ->
+                        "This account has ${count(tx, "transaction")}. Archive it " +
+                            "instead to hide it while keeping your history."
+                    childEmis > 0 ->
+                        "This account has ${count(childEmis, "EMI plan")}. Archive it " +
+                            "instead to hide it while keeping your history."
+                    else ->
+                        "This account is used by ${count(rules, "recurring payment")}. " +
+                            "Delete or change those first, or archive the account."
                 },
             )
         }
@@ -382,6 +464,10 @@ class FinanceRepository(
 
     private fun SupportSQLiteDatabase.bankCatalog() = BankCatalog(readBanks())
 
+    /** Non-empty iff the bank name contains an ASCII letter, digit, or `&` (matches `BankLogoResolver.normalize`). */
+    private fun hasBankNameContent(name: String): Boolean =
+        name.lowercase(Locale.ROOT).any { it in 'a'..'z' || it in '0'..'9' || it == '&' }
+
     /**
      * The key of the bank called [name], adding it first if the app doesn't know it yet. "hdfc bank ltd" finds the built-in
      * HDFC Bank and "my credit union" twice finds the one bank, so accounts and cards that name a bank always share it.
@@ -392,7 +478,7 @@ class FinanceRepository(
         if (wanted.length > MAX_BANK_NAME) throw FinanceValidationException("Keep the bank's name under $MAX_BANK_NAME characters.")
         val catalog = bankCatalog()
         catalog.exact(wanted)?.key ?: run {
-            if (BankLogoResolver.normalize(wanted).isEmpty()) throw FinanceValidationException("Enter the bank's name.")
+            if (!hasBankNameContent(wanted)) throw FinanceValidationException("Enter the bank's name.")
             val key = BankCatalog.newCustomKey()
             insertOrThrow(FinanceDatabase.BANKS, null, FinanceRows.bank(CustomBank(key, wanted, clock())))
             key
@@ -406,7 +492,7 @@ class FinanceRepository(
      */
     suspend fun renameBank(key: String, name: String) = io {
         val wanted = name.trim().replace(Regex("\\s+"), " ")
-        if (wanted.isEmpty() || BankLogoResolver.normalize(wanted).isEmpty()) throw FinanceValidationException("Enter the bank's name.")
+        if (wanted.isEmpty() || !hasBankNameContent(wanted)) throw FinanceValidationException("Enter the bank's name.")
         if (wanted.length > MAX_BANK_NAME) throw FinanceValidationException("Keep the bank's name under $MAX_BANK_NAME characters.")
         val catalog = bankCatalog()
         val bank = catalog.all.firstOrNull { it.key == key && !it.builtIn } ?: throw FinanceValidationException("That bank isn't one you added.")
@@ -438,11 +524,17 @@ class FinanceRepository(
      * Balance of every account (archived included), by id: from everything recorded, or - with [asOf] - from what is dated
      * before it, so an entry dated ahead (a bill entered before its day) moves the balance on its day, not before.
      */
-    suspend fun accountBalances(asOf: LocalDateTime? = null): Map<Long, Long> = io {
+    suspend fun accountBalances(asOf: LocalDateTime? = null): Map<Long, Long> = io { readAccountBalances(asOf) }
+
+    private fun SupportSQLiteDatabase.readAccountBalances(
+        asOf: LocalDateTime? = null,
+        preloadedAccounts: List<Account>? = null,
+    ): Map<Long, Long> {
         val dated = asOf?.let { "WHERE occurred_at < ${it.toStorage()}" } ?: ""
         val datedAnd = asOf?.let { "AND occurred_at < ${it.toStorage()} " } ?: ""
-        val openings = query(FinanceDatabase.ACCOUNTS, arrayOf("id", "opening_balance"), null, null, null, null, null)
-            .map { it.long("id") to it.long("opening_balance") }
+        val openings = preloadedAccounts?.mapNotNull { a -> a.id?.let { it to a.openingBalance } }
+            ?: query(FinanceDatabase.ACCOUNTS, arrayOf("id", "opening_balance"), null, null, null, null, null)
+                .map { it.long("id") to it.long("opening_balance") }
 
         val income = mutableMapOf<Long, Long>()
         val expense = mutableMapOf<Long, Long>()
@@ -464,7 +556,7 @@ class FinanceRepository(
             null,
         ).map { it.long("to_account_id") to it.long("total") }.toMap()
 
-        openings.associate { (id, opening) ->
+        return openings.associate { (id, opening) ->
             id to accountBalance(
                 opening,
                 AccountFlows(
@@ -482,6 +574,10 @@ class FinanceRepository(
      * in and take away what went out to get how the account's balance changed over that time.
      */
     suspend fun accountFlowsBetween(accountId: Long, from: LocalDateTime, to: LocalDateTime): AccountFlows = io {
+        readAccountFlowsBetween(accountId, from, to)
+    }
+
+    private fun SupportSQLiteDatabase.readAccountFlowsBetween(accountId: Long, from: LocalDateTime, to: LocalDateTime): AccountFlows {
         val range = "occurred_at >= ${from.toStorage()} AND occurred_at < ${to.toStorage()}"
         var income = 0L
         var expense = 0L
@@ -501,46 +597,56 @@ class FinanceRepository(
                 "WHERE type = 'transfer' AND to_account_id = $accountId AND $range GROUP BY to_account_id",
             null,
         ).map { it.long("total") }.sum()
-        AccountFlows(income = income, expense = expense, transferIn = transferIn, transferOut = transferOut)
+        return AccountFlows(income = income, expense = expense, transferIn = transferIn, transferOut = transferOut)
     }
 
     /**
      * Where each of [cards] stood at its last statement (the day it was made up, on or before [today]) and what has been put onto
      * it since, as of the end of [today] - the figures `cardBill` turns into what is due. A card with no statement day has none.
+     *
+     * Runs in a single database pass and excludes EMI conversion credits for purchases made *after* statement close from [StatementFigures.paidSince]
+     * so converting a current-cycle swipe to EMI never falsely marks last month's closed bill as paid.
      */
-    suspend fun cardStatementFigures(cards: List<Account>, today: LocalDate): Map<Long, StatementFigures> {
+    suspend fun cardStatementFigures(cards: List<Account>, today: LocalDate): Map<Long, StatementFigures> = io {
         val untilEndOfToday = today.plusDays(1).atStartOfDay()
         val result = HashMap<Long, StatementFigures>()
         val byStatement = cards.filter { it.id != null && it.statementDay != null }.groupBy { previousOnDay(it.statementDay!!, today) }
+        if (byStatement.isEmpty()) return@io result
+        val checkEmiConversions = hasFinancedEmis()
         for ((statement, group) in byStatement) {
             val endOfStatementDay = statement.plusDays(1).atStartOfDay()
-            val balances = accountBalances(asOf = endOfStatementDay)
+            val balances = readAccountBalances(asOf = endOfStatementDay)
             for (card in group) {
                 val id = card.id!!
-                val flows = accountFlowsBetween(id, endOfStatementDay, untilEndOfToday)
+                val flows = readAccountFlowsBetween(id, endOfStatementDay, untilEndOfToday)
+                val unbilledConversionCredits = if (checkEmiConversions) {
+                    readUnbilledEmiConversionCredits(id, endOfStatementDay, untilEndOfToday)
+                } else {
+                    0L
+                }
                 result[id] = StatementFigures(
                     statementDate = statement,
                     owedAtStatement = maxOf(0L, -(balances[id] ?: 0L)),
-                    paidSince = flows.income + flows.transferIn,
+                    paidSince = (flows.income + flows.transferIn - unbilledConversionCredits).coerceAtLeast(0L),
                 )
             }
         }
-        return result
+        result
     }
 
     // ---------------------------------------------------------- categories
 
-    suspend fun categories(): List<Category> = io {
-        query(
-            FinanceDatabase.CATEGORIES,
-            null,
-            null,
-            null,
-            null,
-            null,
-            "type ASC, archived ASC, sort_order ASC, id ASC",
-        ).map(FinanceRows::toCategory)
-    }
+    suspend fun categories(): List<Category> = io { readCategories() }
+
+    private fun SupportSQLiteDatabase.readCategories(): List<Category> = query(
+        FinanceDatabase.CATEGORIES,
+        null,
+        null,
+        null,
+        null,
+        null,
+        "type ASC, archived ASC, sort_order ASC, id ASC",
+    ).map(FinanceRows::toCategory)
 
     private fun SupportSQLiteDatabase.readCategory(id: Long): Category? =
         query(FinanceDatabase.CATEGORIES, null, "id = ?", arrayOf(id.toString()), null, null, null)
@@ -672,14 +778,19 @@ class FinanceRepository(
         }
         val tx = scalarLong("SELECT COUNT(*) FROM ${FinanceDatabase.TRANSACTIONS} WHERE category_id = $id") ?: 0
         val rules = scalarLong("SELECT COUNT(*) FROM ${FinanceDatabase.RECURRING_RULES} WHERE category_id = $id") ?: 0
-        if (tx > 0 || rules > 0) {
+        val emis = scalarLong("SELECT COUNT(*) FROM ${FinanceDatabase.ACCOUNTS} WHERE loan_category_id = $id") ?: 0
+        if (tx > 0 || rules > 0 || emis > 0) {
             throw FinanceConflictException(
-                if (tx > 0) {
-                    "This category has ${count(tx, "transaction")}. Archive it " +
-                        "instead to hide it while keeping your history."
-                } else {
-                    "This category is used by ${count(rules, "recurring payment")}. " +
-                        "Change those first, or archive the category."
+                when {
+                    tx > 0 ->
+                        "This category has ${count(tx, "transaction")}. Archive it " +
+                            "instead to hide it while keeping your history."
+                    emis > 0 ->
+                        "This category is used by ${count(emis, "EMI plan")}. Archive it " +
+                            "instead to hide it while keeping your history."
+                    else ->
+                        "This category is used by ${count(rules, "recurring payment")}. " +
+                            "Change those first, or archive the category."
                 },
             )
         }
@@ -767,17 +878,31 @@ class FinanceRepository(
      * the same number the dashboard shows; a person's part is only ever a share of it, since an expense is one record that
      * names at most one person. Transfers and income are never spending.
      */
-    suspend fun peopleSpending(range: DateRange? = null, asOf: LocalDateTime? = null): PeopleSpending = io {
+    suspend fun peopleSpending(
+        range: DateRange? = null,
+        asOf: LocalDateTime? = null,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): PeopleSpending = io {
+        readPeopleSpending(range, asOf, mode)
+    }
+
+    private fun SupportSQLiteDatabase.readPeopleSpending(
+        range: DateRange? = null,
+        asOf: LocalDateTime? = null,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): PeopleSpending {
         // With [asOf], only what is dated before it: what has been spent by then (see `settledCutoff`).
         val window = range?.let { " AND occurred_at >= ${it.start.toStorage()} AND occurred_at < ${it.end.toStorage()}" }.orEmpty() +
             asOf?.let { " AND occurred_at < ${it.toStorage()}" }.orEmpty()
-        val (total, count) = rawQuery(
-            "SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM ${FinanceDatabase.TRANSACTIONS} WHERE type = 'expense'$window",
+        val cashFlow = mode == SpendingMode.CashFlow && hasFinancedEmis()
+        val financedFilter = if (cashFlow) " AND financed_by_account_id IS NULL" else ""
+        val (baseTotal, baseCount) = rawQuery(
+            "SELECT COALESCE(SUM(amount), 0), COUNT(*) FROM ${FinanceDatabase.TRANSACTIONS} WHERE type = 'expense'$financedFilter$window",
             null,
         ).use { it.moveToFirst(); it.getLong(0) to it.getInt(1) }
-        val perPerson = rawQuery(
+        val basePerPerson = rawQuery(
             "SELECT person_id, SUM(amount) AS total, COUNT(*) AS n, MAX(occurred_at) AS latest " +
-                "FROM ${FinanceDatabase.TRANSACTIONS} WHERE type = 'expense' AND person_id IS NOT NULL$window " +
+                "FROM ${FinanceDatabase.TRANSACTIONS} WHERE type = 'expense'$financedFilter AND person_id IS NOT NULL$window " +
                 "GROUP BY person_id ORDER BY total DESC",
             null,
         ).map {
@@ -788,7 +913,15 @@ class FinanceRepository(
                 lastAt = it.long("latest").toLocalDateTime(),
             )
         }
-        PeopleSpending(totalExpense = total, expenseCount = count, byPerson = perPerson)
+        if (!cashFlow) return PeopleSpending(totalExpense = baseTotal, expenseCount = baseCount, byPerson = basePerPerson)
+        val tWindow = range?.let { " AND t.occurred_at >= ${it.start.toStorage()} AND t.occurred_at < ${it.end.toStorage()}" }.orEmpty() +
+            asOf?.let { " AND t.occurred_at < ${it.toStorage()}" }.orEmpty()
+        val (emiOverall, emiByPerson) = readSubLoanPrincipalForPeople(tWindow)
+        return PeopleSpending(
+            totalExpense = baseTotal + emiOverall.first,
+            expenseCount = baseCount + emiOverall.second,
+            byPerson = mergePersonTotals(basePerPerson, emiByPerson),
+        )
     }
 
     /** The person an expense may name: an expense only, someone who exists, and - for a new link - not archived. */
@@ -865,8 +998,8 @@ class FinanceRepository(
         validatePicture(t.picture)
         validateTags(t.type, t.tagIds)
         // A split group is never set here: only the split functions below make or end one (a new row is on its own; an edited one keeps
-        // the group it has, or none).
-        val toSave = t.copy(payee = clean(t.payee), note = clean(t.note), updatedAt = clock(), splitGroup = null)
+        // the group it has, or none). Similarly `financedByAccountId` is only set by `createPurchaseEmi` and preserved on edits.
+        val toSave = t.copy(payee = clean(t.payee), note = clean(t.note), updatedAt = clock(), splitGroup = null, financedByAccountId = null)
         // The row and its tags are one step: both are written, or neither.
         transaction {
             if (t.id == null) {
@@ -874,17 +1007,24 @@ class FinanceRepository(
                 writeTags(id, toSave.tagIds)
                 toSave.copy(id = id)
             } else {
+                val existingFinanced = scalarLong(
+                    "SELECT financed_by_account_id FROM ${FinanceDatabase.TRANSACTIONS} WHERE id = ${t.id}",
+                )
+                if (existingFinanced != null && toSave.type != TransactionType.Expense) {
+                    throw FinanceValidationException("This purchase is on an EMI plan, so it must stay an expense.")
+                }
+                val withLink = toSave.copy(financedByAccountId = existingFinanced)
                 val group = splitGroupOf(t.id)
-                if (group != null) return@transaction savePartOfSplit(toSave.copy(splitGroup = group), group)
+                if (group != null) return@transaction savePartOfSplit(withLink.copy(splitGroup = group), group)
                 val count = update(
                     FinanceDatabase.TRANSACTIONS,
-                    FinanceRows.transaction(toSave),
+                    FinanceRows.transaction(withLink),
                     "id = ?",
                     arrayOf(t.id.toString()),
                 )
                 if (count == 0) throw FinanceConflictException("This transaction no longer exists.")
-                writeTags(t.id, toSave.tagIds)
-                toSave
+                writeTags(t.id, withLink.tagIds)
+                withLink
             }
         }
     }
@@ -1146,6 +1286,7 @@ class FinanceRepository(
             .use { if (it.moveToFirst()) FinanceRows.toTransaction(it) else null }
             ?: throw FinanceConflictException("This transaction no longer exists.")
         if (row.splitGroup != null) throw FinanceValidationException("This payment is already split.")
+        if (row.financedByAccountId != null) throw FinanceValidationException("A purchase on an EMI plan can't be split.")
         return withTags(listOf(row)).single()
     }
 
@@ -1492,7 +1633,13 @@ class FinanceRepository(
         query: TransactionQuery,
         after: TransactionCursor? = null,
         limit: Int = 50,
-    ): TransactionPage = io {
+    ): TransactionPage = io { readTransactions(query, after, limit) }
+
+    private fun SupportSQLiteDatabase.readTransactions(
+        query: TransactionQuery,
+        after: TransactionCursor? = null,
+        limit: Int = 50,
+    ): TransactionPage {
         val (where, args) = where(query)
         val cursorClause = after?.let {
             " AND (t.occurred_at < ${it.occurredAtMs} OR (t.occurred_at = ${it.occurredAtMs} AND t.id < ${it.id}))"
@@ -1504,7 +1651,7 @@ class FinanceRepository(
         val hasMore = rows.size > limit
         // The page's tags in one more query, whatever its size (not one a row).
         val items = withTags(rows.take(limit))
-        TransactionPage(
+        return TransactionPage(
             items,
             if (hasMore && items.isNotEmpty()) {
                 TransactionCursor(items.last().occurredAt.toStorage(), items.last().id!!)
@@ -1514,15 +1661,24 @@ class FinanceRepository(
         )
     }
 
-    /** Income/expense totals for everything matching [query] (transfers are never income or spending). */
-    suspend fun summaryFor(query: TransactionQuery): PeriodSummary = io {
+    /** Income/expense totals for everything matching [query] (transfers are never income or spending, except child EMI principal in CashFlow mode). */
+    suspend fun summaryFor(query: TransactionQuery, mode: SpendingMode = SpendingMode.CashFlow): PeriodSummary = io {
+        readSummaryFor(query, mode)
+    }
+
+    private fun SupportSQLiteDatabase.readSummaryFor(
+        query: TransactionQuery,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): PeriodSummary {
         val (where, args) = where(query)
+        val cashFlow = mode == SpendingMode.CashFlow && hasFinancedEmis()
+        val financedClause = if (cashFlow) " AND (t.type = 'income' OR t.financed_by_account_id IS NULL)" else ""
         var income = 0L
         var expense = 0L
         var count = 0
         rawQuery(
             "SELECT t.type AS type, SUM(t.amount) AS total, COUNT(*) AS n $joins " +
-                "WHERE $where AND t.type IN ('income', 'expense') GROUP BY t.type",
+                "WHERE $where AND t.type IN ('income', 'expense')$financedClause GROUP BY t.type",
             args.toTypedArray(),
         ).map { Triple(it.string("type"), it.long("total"), it.int("n")) }
             .forEach { (type, total, n) ->
@@ -1530,10 +1686,19 @@ class FinanceRepository(
                 if (type == "income") income = total
                 if (type == "expense") expense = total
             }
-        PeriodSummary(income = income, expense = expense, count = count)
+        if (cashFlow) {
+            val (emiPrincipal, emiCount) = readSubLoanPrincipalSummary(query)
+            expense += emiPrincipal
+            count += emiCount
+        }
+        return PeriodSummary(income = income, expense = expense, count = count)
     }
 
-    suspend fun summary(range: DateRange): PeriodSummary = summaryFor(TransactionQuery(range = range))
+    suspend fun summary(range: DateRange, mode: SpendingMode = SpendingMode.CashFlow): PeriodSummary =
+        summaryFor(TransactionQuery(range = range), mode)
+
+    /** Whether the ledger has any financed bulk-purchase / credit-card EMI plans. */
+    suspend fun hasFinancedPurchases(): Boolean = io { hasFinancedEmis() }
 
     /** Everything dated from [from] up to (not including) [to], oldest first: what a forecast reads of the days ahead. */
     suspend fun transactionsBetween(from: LocalDateTime, to: LocalDateTime): List<FinanceTransaction> = io {
@@ -1555,6 +1720,7 @@ class FinanceRepository(
     suspend fun spentOutsideRepeats(from: LocalDateTime, to: LocalDateTime): Long = io {
         scalarLong(
             "SELECT SUM(amount) FROM ${FinanceDatabase.TRANSACTIONS} WHERE type = 'expense' AND recurring_id IS NULL " +
+                "AND financed_by_account_id IS NULL " +
                 "AND occurred_at >= ${from.toStorage()} AND occurred_at < ${to.toStorage()}",
         ) ?: 0L
     }
@@ -1567,7 +1733,7 @@ class FinanceRepository(
         query(
             FinanceDatabase.TRANSACTIONS,
             null,
-            "type = 'expense' AND recurring_id IS NULL AND payee IS NOT NULL AND TRIM(payee) != '' " +
+            "type = 'expense' AND recurring_id IS NULL AND financed_by_account_id IS NULL AND payee IS NOT NULL AND TRIM(payee) != '' " +
                 "AND occurred_at >= ${from.toStorage()} AND occurred_at < ${to.toStorage()}",
             null,
             null,
@@ -1591,13 +1757,28 @@ class FinanceRepository(
         meta(DISMISSED_REPEATS)?.split('\n')?.filter { it.isNotEmpty() }?.toSet().orEmpty()
 
     /** Totals per category for [type] (income or expense), largest first. */
-    suspend fun categoryTotals(range: DateRange, type: TransactionType): List<CategoryTotal> = io {
-        rawQuery(
+    suspend fun categoryTotals(
+        range: DateRange,
+        type: TransactionType,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): List<CategoryTotal> = io {
+        readCategoryTotals(range, type, mode)
+    }
+
+    private fun SupportSQLiteDatabase.readCategoryTotals(
+        range: DateRange,
+        type: TransactionType,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): List<CategoryTotal> {
+        val cashFlow = type == TransactionType.Expense && mode == SpendingMode.CashFlow && hasFinancedEmis()
+        val financedFilter = if (cashFlow) " AND financed_by_account_id IS NULL" else ""
+        val base = rawQuery(
             "SELECT category_id, SUM(amount) AS total, COUNT(*) AS n FROM ${FinanceDatabase.TRANSACTIONS} " +
-                "WHERE type = ? AND occurred_at >= ${range.start.toStorage()} AND occurred_at < ${range.end.toStorage()} " +
+                "WHERE type = ?$financedFilter AND occurred_at >= ${range.start.toStorage()} AND occurred_at < ${range.end.toStorage()} " +
                 "GROUP BY category_id ORDER BY total DESC",
             arrayOf(type.key),
         ).map { CategoryTotal(categoryId = it.long("category_id"), amount = it.long("total"), count = it.int("n")) }
+        return if (cashFlow) mergeCategoryTotals(base, readSubLoanPrincipalByCategory(range)) else base
     }
 
     /**
@@ -1680,34 +1861,98 @@ class FinanceRepository(
         withTags(found.values.take(limit))
     }
 
+    /**
+     * Auto-recorded recurring transactions (`recurring_id IS NOT NULL`) of [type] within [days] calendar days either side
+     * of [occurredAt], hydrated with their tags, together with the referenced recurring rules (for checking whether a rule
+     * repeats daily). Used by receipt sharing to match a paid bill to its recurring entry even when the rule recorded at
+     * midnight or the amount shifted (e.g. cashback or fees).
+     */
+    suspend fun recurringTransactionsAround(
+        type: TransactionType,
+        occurredAt: LocalDateTime,
+        days: Long,
+    ): Pair<List<FinanceTransaction>, Map<Long, RecurringRule>> = io {
+        val from = startOfDay(occurredAt.minusDays(days))
+        val until = startOfDay(occurredAt.plusDays(days + 1))
+        val rows = rawQuery(
+            "SELECT * FROM ${FinanceDatabase.TRANSACTIONS} WHERE recurring_id IS NOT NULL AND type = ? " +
+                "AND occurred_at >= ${from.toStorage()} AND occurred_at < ${until.toStorage()} " +
+                "ORDER BY occurred_at DESC, id DESC",
+            arrayOf(type.key),
+        ).map(FinanceRows::toTransaction)
+        if (rows.isEmpty()) return@io emptyList<FinanceTransaction>() to emptyMap()
+        val ruleIds = rows.mapNotNull { it.recurringId }.distinct()
+        val rules = if (ruleIds.isEmpty()) {
+            emptyMap()
+        } else {
+            val placeholders = ruleIds.joinToString(",") { "?" }
+            rawQuery(
+                "SELECT * FROM ${FinanceDatabase.RECURRING_RULES} WHERE id IN ($placeholders)",
+                ruleIds.map { it.toString() }.toTypedArray(),
+            ).map(FinanceRows::toRecurring).associateBy { it.id!! }
+        }
+        withTags(rows) to rules
+    }
+
     /** The reference an entry made from a shared payment carries in its note ("Ref 428312345678"), or null. */
     private fun referenceIn(note: String?): String? = note?.let { noteReference.find(it)?.groupValues?.get(1) }
 
     private val noteReference = Regex("""\bRef\s+([A-Za-z0-9]{6,35})\b""")
 
     /** One entry per calendar day in [range] that has [type] activity. */
-    suspend fun dailyTotals(range: DateRange, type: TransactionType): List<DailyTotal> = io {
-        rawQuery(
+    suspend fun dailyTotals(
+        range: DateRange,
+        type: TransactionType,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): List<DailyTotal> = io {
+        readDailyTotals(range, type, mode)
+    }
+
+    private fun SupportSQLiteDatabase.readDailyTotals(
+        range: DateRange,
+        type: TransactionType,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): List<DailyTotal> {
+        val cashFlow = type == TransactionType.Expense && mode == SpendingMode.CashFlow && hasFinancedEmis()
+        val financedFilter = if (cashFlow) " AND financed_by_account_id IS NULL" else ""
+        val base = rawQuery(
             "SELECT strftime('%Y-%m-%d', occurred_at / 1000, 'unixepoch') AS day, SUM(amount) AS total " +
                 "FROM ${FinanceDatabase.TRANSACTIONS} " +
-                "WHERE type = ? AND occurred_at >= ${range.start.toStorage()} AND occurred_at < ${range.end.toStorage()} " +
+                "WHERE type = ?$financedFilter AND occurred_at >= ${range.start.toStorage()} AND occurred_at < ${range.end.toStorage()} " +
                 "GROUP BY day ORDER BY day",
             arrayOf(type.key),
         ).map { DailyTotal(day = LocalDate.parse(it.string("day")), amount = it.long("total")) }
+        return if (cashFlow) mergeDailyTotals(base, readSubLoanPrincipalByDay(range)) else base
     }
 
     /**
      * Income and expense per month from [from] through [to] inclusive - months without activity are included as zeros. With
      * [asOf], only what is dated before it (the month in progress so far, see `settledCutoff`).
      */
-    suspend fun monthlyTotals(from: MonthKey, to: MonthKey, asOf: LocalDateTime? = null): List<MonthTotals> = io {
+    suspend fun monthlyTotals(
+        from: MonthKey,
+        to: MonthKey,
+        asOf: LocalDateTime? = null,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): List<MonthTotals> = io {
+        readMonthlyTotals(from, to, asOf, mode)
+    }
+
+    private fun SupportSQLiteDatabase.readMonthlyTotals(
+        from: MonthKey,
+        to: MonthKey,
+        asOf: LocalDateTime? = null,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): List<MonthTotals> {
         val end = asOf?.takeIf { it.isBefore(to.end) } ?: to.end
+        val cashFlow = mode == SpendingMode.CashFlow && hasFinancedEmis()
+        val financedClause = if (cashFlow) " AND (type = 'income' OR financed_by_account_id IS NULL)" else ""
         val income = mutableMapOf<Int, Long>()
         val expense = mutableMapOf<Int, Long>()
         rawQuery(
             "SELECT CAST(strftime('%Y%m', occurred_at / 1000, 'unixepoch') AS INTEGER) AS month, type, SUM(amount) AS total " +
                 "FROM ${FinanceDatabase.TRANSACTIONS} " +
-                "WHERE type IN ('income', 'expense') AND occurred_at >= ${from.start.toStorage()} AND occurred_at < ${end.toStorage()} " +
+                "WHERE type IN ('income', 'expense')$financedClause AND occurred_at >= ${from.start.toStorage()} AND occurred_at < ${end.toStorage()} " +
                 "GROUP BY month, type",
             null,
         ).map { Triple(it.int("month"), it.string("type"), it.long("total")) }
@@ -1715,20 +1960,133 @@ class FinanceRepository(
                 if (type == "income") income[month] = total
                 if (type == "expense") expense[month] = total
             }
-        generateSequence(from) { it.next }
+        if (cashFlow) {
+            for ((month, total) in readSubLoanPrincipalByMonth(from, end)) {
+                expense[month] = (expense[month] ?: 0L) + total
+            }
+        }
+        return generateSequence(from) { it.next }
             .takeWhile { !it.isAfter(to) }
             .map { MonthTotals(it, income[it.toInt()] ?: 0, expense[it.toInt()] ?: 0) }
             .toList()
     }
 
     /** How many transactions are dated at or after [from]: the upcoming ones, when it is the settled cutoff. */
-    suspend fun countFrom(from: LocalDateTime): Int = io {
+    suspend fun countFrom(from: LocalDateTime): Int = io { readCountFrom(from) }
+
+    private fun SupportSQLiteDatabase.readCountFrom(from: LocalDateTime): Int =
         (scalarLong("SELECT COUNT(*) FROM ${FinanceDatabase.TRANSACTIONS} WHERE occurred_at >= ${from.toStorage()}") ?: 0).toInt()
-    }
 
     /** The first month with any recorded transaction, if any. */
-    suspend fun firstActiveMonth(): MonthKey? = io {
+    suspend fun firstActiveMonth(): MonthKey? = io { readFirstActiveMonth() }
+
+    private fun SupportSQLiteDatabase.readFirstActiveMonth(): MonthKey? =
         scalarLong("SELECT MIN(occurred_at) FROM ${FinanceDatabase.TRANSACTIONS}")?.let { MonthKey.of(it.toLocalDateTime()) }
+
+    // --------------------------------------------------------- batched reads
+
+    /** Reads all reference data for [com.example.normpix.finance.ui.FinanceController.reload] in one database pass. */
+    suspend fun referenceData(): FinanceReferenceData = io {
+        val accounts = readAccounts()
+        val categories = readCategories()
+        val asOf = settledCutoff()
+        FinanceReferenceData(
+            accounts = accounts,
+            categories = categories,
+            asOf = asOf,
+            balances = readAccountBalances(asOf = asOf, preloadedAccounts = accounts),
+            upcomingCount = readCountFrom(asOf),
+            defaultAccountId = meta("default_account_id")?.toLongOrNull(),
+            currencyCode = meta("currency") ?: CurrencySpec.INR.code,
+            customBanks = readBanks(),
+            people = readPeople(),
+            tags = readTags(),
+            goals = readGoals(),
+            debts = readDebts(),
+        )
+    }
+
+    /** Reads everything Home needs in one database pass, reusing categories and this month's expense totals for budgets. */
+    suspend fun loadHomeSnapshot(
+        now: LocalDateTime,
+        comingUpDays: Long,
+        topLimit: Int,
+    ): HomeSnapshot = io {
+        val month = MonthKey.of(now)
+        val asOf = com.example.normpix.finance.domain.settledCutoff(now)
+        val soFar = month.range.settledBy(asOf)
+        val horizon = now.plusDays(comingUpDays)
+        val categories = readCategories()
+        val parents = categories.parentMap()
+        val compare = comparisonRange(month, now.toLocalDate())
+        val upcoming = readRules()
+            .filter { it.active && !it.isFinished }
+            .flatMap { rule -> upcomingOccurrences(rule, 8).filter { !it.isAfter(horizon) }.map { it to rule } }
+            .sortedBy { it.first }
+        val expenseTotalsSoFar = readCategoryTotals(soFar, TransactionType.Expense)
+        HomeSnapshot(
+            month = month,
+            summary = readSummaryFor(TransactionQuery(range = soFar)),
+            previous = readSummaryFor(TransactionQuery(range = compare)),
+            recent = readTransactions(TransactionQuery(before = asOf), limit = 5).items,
+            topSpending = rollUpToParents(expenseTotalsSoFar, parents).take(topLimit),
+            previousSpending = rollUpToParents(readCategoryTotals(compare, TransactionType.Expense), parents)
+                .associate { it.categoryId to it.amount },
+            budgets = readBudgetOverview(month, asOf = asOf, preloadedCategories = categories, preloadedExpenseTotals = expenseTotalsSoFar),
+            upcoming = upcoming,
+        )
+    }
+
+    /** Reads everything Insights needs for a period in one database pass. */
+    suspend fun loadInsightsSnapshot(
+        range: DateRange,
+        comparison: DateRange,
+        before: DateRange,
+        trendMonth: MonthKey?,
+        asOf: LocalDateTime,
+        mode: SpendingMode = SpendingMode.CashFlow,
+    ): InsightsSnapshot = io {
+        val parents = parentIds()
+        val hasFinanced = hasFinancedEmis()
+        InsightsSnapshot(
+            summary = readSummaryFor(TransactionQuery(range = range), mode),
+            previous = readSummaryFor(TransactionQuery(range = comparison), mode),
+            previousExpenses = rollUpToParents(readCategoryTotals(comparison, TransactionType.Expense, mode), parents),
+            expenses = rollUpToParents(readCategoryTotals(range, TransactionType.Expense, mode), parents),
+            income = rollUpToParents(readCategoryTotals(range, TransactionType.Income, mode), parents),
+            daily = readDailyTotals(range, TransactionType.Expense, mode),
+            previousDaily = readDailyTotals(before, TransactionType.Expense, mode),
+            trend = if (trendMonth != null) readMonthlyTotals(trendMonth.addMonths(-5), trendMonth, asOf = asOf, mode = mode) else emptyList(),
+            hasAnyData = readFirstActiveMonth() != null,
+            people = readPeopleSpending(range, mode = mode),
+            hasFinancedPurchases = hasFinanced,
+        )
+    }
+
+    /** Reads one transaction history page, its summary, upcoming entries and emptiness flag in one database pass. */
+    suspend fun loadHistoryPage(
+        query: TransactionQuery,
+        upcomingQuery: TransactionQuery?,
+        pageSize: Int,
+        upcomingMax: Int,
+        lockedPersonId: Long?,
+    ): HistoryPageSnapshot = io {
+        val page = readTransactions(query, limit = pageSize)
+        val totals = readSummaryFor(query)
+        val ahead = upcomingQuery?.let { readTransactions(it, limit = upcomingMax).items.asReversed() }.orEmpty()
+        val aheadTotals = if (ahead.isEmpty() || upcomingQuery == null) PeriodSummary.Empty else readSummaryFor(upcomingQuery)
+        val anyData = page.items.isNotEmpty() || ahead.isNotEmpty() || if (lockedPersonId != null) {
+            readTransactions(TransactionQuery(personIds = setOf(lockedPersonId)), limit = 1).items.isNotEmpty()
+        } else {
+            readFirstActiveMonth() != null
+        }
+        HistoryPageSnapshot(
+            page = page,
+            summary = totals,
+            upcoming = ahead,
+            upcomingSummary = aheadTotals,
+            hasAnyData = anyData,
+        )
     }
 
     // -------------------------------------------------------------- budgets
@@ -1804,10 +2162,27 @@ class FinanceRepository(
      * current month on, a budget on an archived category is left out: nothing can be spent in it any more, and its unspent limit
      * would only add to what is "left to spend". Past months keep theirs, as they were.
      */
-    suspend fun budgetOverview(month: MonthKey, asOf: LocalDateTime? = null): BudgetOverview {
-        val limits = withoutArchived(resolveBudgets(budgetRows(), month), month)
-        val totals = categoryTotals(asOf?.let { month.range.settledBy(it) } ?: month.range, TransactionType.Expense)
-        val parents = io { parentIds() }
+    suspend fun budgetOverview(month: MonthKey, asOf: LocalDateTime? = null): BudgetOverview = io {
+        readBudgetOverview(month, asOf)
+    }
+
+    private fun SupportSQLiteDatabase.readBudgetOverview(
+        month: MonthKey,
+        asOf: LocalDateTime? = null,
+        preloadedCategories: List<Category>? = null,
+        preloadedExpenseTotals: List<CategoryTotal>? = null,
+    ): BudgetOverview {
+        val resolved = resolveBudgets(readBudgets(), month)
+        val limits = if (month.isBefore(MonthKey.of(clock())) || resolved.keys.all { it == null }) {
+            resolved
+        } else {
+            val archived = preloadedCategories?.asSequence()?.filter { it.archived }?.mapNotNull { it.id }?.toSet()
+                ?: readArchivedCategoryIds()
+            if (archived.isEmpty()) resolved else resolved.filterKeys { it == null || it !in archived }
+        }
+        val totals = preloadedExpenseTotals
+            ?: readCategoryTotals(asOf?.let { month.range.settledBy(it) } ?: month.range, TransactionType.Expense)
+        val parents = preloadedCategories?.parentMap() ?: parentIds()
         return buildBudgetOverview(
             month = month,
             limits = limits,
@@ -1817,47 +2192,54 @@ class FinanceRepository(
         )
     }
 
-    /** [limits] without the budgets on archived categories, from the current month on (see [budgetOverview]). */
-    private suspend fun withoutArchived(limits: Map<Long?, Long>, month: MonthKey): Map<Long?, Long> {
-        if (month.isBefore(MonthKey.of(clock())) || limits.keys.all { it == null }) return limits
-        val archived = io {
-            rawQuery("SELECT id FROM ${FinanceDatabase.CATEGORIES} WHERE archived = 1", null).map { it.long("id") }.toSet()
-        }
-        return if (archived.isEmpty()) limits else limits.filterKeys { it == null || it !in archived }
-    }
+    private fun SupportSQLiteDatabase.readArchivedCategoryIds(): Set<Long> =
+        rawQuery("SELECT id FROM ${FinanceDatabase.CATEGORIES} WHERE archived = 1", null).map { it.long("id") }.toSet()
 
     /**
      * Month-by-month budget results, newest first, for months (up to
      * [maxMonths] back from [until]) that had any budget in effect. With [asOf], spending dated from it on is left out (the
      * month in progress so far).
      */
-    suspend fun budgetHistory(until: MonthKey, maxMonths: Int = 24, asOf: LocalDateTime? = null): List<BudgetHistoryEntry> {
-        val rows = budgetRows()
-        if (rows.isEmpty()) return emptyList()
-        val parents = io { parentIds() }
+    suspend fun budgetHistory(until: MonthKey, maxMonths: Int = 24, asOf: LocalDateTime? = null): List<BudgetHistoryEntry> = io {
+        val rows = readBudgets()
+        if (rows.isEmpty()) return@io emptyList()
+        val parents = parentIds()
         var start = rows.first().effectiveMonth
         val earliest = until.addMonths(-(maxMonths - 1))
         if (start.isBefore(earliest)) start = earliest
-        if (start.isAfter(until)) return emptyList()
+        if (start.isAfter(until)) return@io emptyList()
         val historyEnd = asOf?.takeIf { it.isBefore(until.end) } ?: until.end
+        val currentMonth = MonthKey.of(clock())
+        var archived: Set<Long>? = null
 
-        val byMonth = io {
-            val result = mutableMapOf<Int, MutableMap<Long, Long>>()
-            rawQuery(
-                "SELECT CAST(strftime('%Y%m', occurred_at / 1000, 'unixepoch') AS INTEGER) AS month, category_id, SUM(amount) AS total " +
-                    "FROM ${FinanceDatabase.TRANSACTIONS} " +
-                    "WHERE type = 'expense' AND occurred_at >= ${start.start.toStorage()} AND occurred_at < ${historyEnd.toStorage()} " +
-                    "GROUP BY month, category_id",
-                null,
-            ).map { Triple(it.int("month"), it.long("category_id"), it.long("total")) }
-                .forEach { (month, category, total) -> result.getOrPut(month) { mutableMapOf() }[category] = total }
-            result
+        val cashFlow = hasFinancedEmis()
+        val financedFilter = if (cashFlow) " AND financed_by_account_id IS NULL" else ""
+        val byMonth = mutableMapOf<Int, MutableMap<Long, Long>>()
+        rawQuery(
+            "SELECT CAST(strftime('%Y%m', occurred_at / 1000, 'unixepoch') AS INTEGER) AS month, category_id, SUM(amount) AS total " +
+                "FROM ${FinanceDatabase.TRANSACTIONS} " +
+                "WHERE type = 'expense'$financedFilter AND occurred_at >= ${start.start.toStorage()} AND occurred_at < ${historyEnd.toStorage()} " +
+                "GROUP BY month, category_id",
+            null,
+        ).map { Triple(it.int("month"), it.long("category_id"), it.long("total")) }
+            .forEach { (month, category, total) -> byMonth.getOrPut(month) { mutableMapOf() }[category] = total }
+        if (cashFlow) {
+            for ((month, category, total) in readSubLoanPrincipalByMonthAndCategory(start, historyEnd)) {
+                val map = byMonth.getOrPut(month) { mutableMapOf() }
+                map[category] = (map[category] ?: 0L) + total
+            }
         }
 
         val entries = mutableListOf<BudgetHistoryEntry>()
         var m = until
         while (!m.isBefore(start)) {
-            val limits = withoutArchived(resolveBudgets(rows, m), m)
+            val resolved = resolveBudgets(rows, m)
+            val limits = if (m.isBefore(currentMonth) || resolved.keys.all { it == null }) {
+                resolved
+            } else {
+                val hidden = archived ?: readArchivedCategoryIds().also { archived = it }
+                if (hidden.isEmpty()) resolved else resolved.filterKeys { it == null || it !in hidden }
+            }
             if (limits.isNotEmpty()) {
                 val categories = byMonth[m.toInt()] ?: emptyMap()
                 entries += BudgetHistoryEntry(
@@ -1872,7 +2254,7 @@ class FinanceRepository(
             }
             m = m.previous
         }
-        return entries
+        entries
     }
 
     // ------------------------------------------------------------ recurring
@@ -2106,7 +2488,7 @@ class FinanceRepository(
         }
         for (date in result.dates) {
             val owed = (-balanceBefore(loan, date)).coerceAtLeast(0L)
-            val split = emiSplit(owed, terms.rateBp, rule.amount)
+            val split = emiSplit(owed, terms.rateBp, rule.amount, terms.taxBp)
             if (split == null) {
                 // Paid off: the rule ends before this day, and this and the later ones are never recorded.
                 next = date
@@ -2116,15 +2498,16 @@ class FinanceRepository(
             val day = date.toLocalDate()
             val window = handPaidEmiDays(loanId, rule.id, day.minusDays(HAND_PAID_WINDOW_DAYS).atStartOfDay(), day.plusDays(HAND_PAID_WINDOW_DAYS + 1).atStartOfDay())
             if (window.any { emiCovered(day, it) }) continue
-            val interestCategoryId = if (split.interest > 0) category?.id else null
-            if (split.interest > 0 && interestCategoryId == null) {
+            val needsCategory = split.interest > 0 || split.tax > 0
+            val interestCategoryId = if (needsCategory) category?.id else null
+            if (needsCategory && interestCategoryId == null) {
                 next = date
                 break
             }
             // Nothing here can be refused (the rule is a transfer between two accounts and the parts are worked out above), but one
             // EMI that somehow is must not stop every other repeating payment from being recorded: it is passed over.
             val entries = try {
-                loanEmiEntries(LoanEmi(loanId, rule.accountId, date, split.principal, split.interest, interestCategoryId, loan.name), now)
+                loanEmiEntries(LoanEmi(loanId, rule.accountId, date, split.principal, split.interest, interestCategoryId, loan.name, tax = split.tax), now)
             } catch (_: FinanceValidationException) {
                 continue
             }
@@ -2195,6 +2578,325 @@ class FinanceRepository(
         val rule = activeEmiRule(loanId) ?: return@io null
         delete(FinanceDatabase.RECURRING_RULES, "id = ?", arrayOf(rule.id.toString()))
         rule
+    }
+
+    /**
+     * Creates a bulk-purchase or credit-card EMI as a hidden child sub-loan under [PurchaseEmiRequest.fundingAccountId],
+     * either recording a new financed purchase (with optional down payment and processing fee + GST) or converting an existing
+     * expense (or its entire split group) in ONE atomic SQL transaction.
+     */
+    suspend fun createPurchaseEmi(request: PurchaseEmiRequest): PurchaseEmiResult = io {
+        val title = request.title.trim()
+        if (title.isEmpty()) throw FinanceValidationException("Give this EMI a name.")
+        val now = clock()
+        transaction {
+            val funding = readAccount(request.fundingAccountId)
+                ?: throw FinanceValidationException("Choose an account to pay this EMI from.")
+            if (funding.isLoan) throw FinanceValidationException("Choose a card, bank, or other account - not another loan.")
+            if (funding.archived) throw FinanceValidationException("${funding.name} is archived. Restore it first.")
+            val category = readCategory(request.categoryId)
+                ?: throw FinanceValidationException("Choose an expense category.")
+            if (category.type != CategoryType.Expense) throw FinanceValidationException("Choose an expense category.")
+            if (request.processingFee < 0 || request.processingFeeTax < 0) {
+                throw FinanceValidationException("Fees can't be negative.")
+            }
+
+            val convertRows: List<FinanceTransaction> = request.convertTransactionId?.let { targetId ->
+                val row = query(FinanceDatabase.TRANSACTIONS, null, "id = ?", arrayOf(targetId.toString()), null, null, null)
+                    .use { if (it.moveToFirst()) FinanceRows.toTransaction(it) else null }
+                    ?: throw FinanceConflictException("This transaction no longer exists.")
+                val groupRows = if (row.splitGroup != null) readSplitRows(row.splitGroup) else withTags(listOf(row))
+                if (groupRows.any { it.type != TransactionType.Expense }) {
+                    throw FinanceValidationException("Only an expense can be converted to an EMI.")
+                }
+                if (groupRows.any { it.financedByAccountId != null }) {
+                    throw FinanceValidationException("This purchase is already on an EMI plan.")
+                }
+                val idList = groupRows.mapNotNull { it.id }.joinToString(",")
+                if ((scalarLong("SELECT COUNT(*) FROM ${FinanceDatabase.DEBTS} WHERE transaction_id IN ($idList)") ?: 0L) > 0L) {
+                    throw FinanceValidationException("A lent/borrowed record can't be converted to an EMI.")
+                }
+                groupRows
+            }.orEmpty()
+
+            val financedPrincipal: Long = if (convertRows.isNotEmpty()) {
+                convertRows.sumOf { it.amount }
+            } else {
+                if (request.purchaseAmount <= 0L) throw FinanceValidationException("Enter an amount greater than zero.")
+                if (request.downPayment < 0L || request.upfrontDiscount < 0L) {
+                    throw FinanceValidationException("Down payment and discount can't be negative.")
+                }
+                val net = request.purchaseAmount - request.downPayment - request.upfrontDiscount
+                if (net <= 0L) throw FinanceValidationException("The amount to finance must be above zero.")
+                net
+            }
+
+            val terms = LoanTerms(
+                principal = financedPrincipal,
+                rateBp = request.rateBp,
+                tenureMonths = request.tenureMonths,
+                emi = request.emi,
+                start = request.firstEmiDate,
+                parentAccountId = funding.id,
+                taxBp = request.taxBp,
+                categoryId = category.id,
+            )
+            terms.fault()?.let { throw FinanceValidationException(it.advice) }
+
+            val sortOrder = ((scalarLong("SELECT MAX(sort_order) FROM ${FinanceDatabase.ACCOUNTS}") ?: -1L) + 1L).toInt()
+            val subLoan = Account(
+                name = title,
+                kind = AccountKind.Loan,
+                openingBalance = 0L,
+                archived = false,
+                sortOrder = sortOrder,
+                createdAt = now,
+                updatedAt = now,
+                bankKey = funding.bankKey,
+                loan = terms,
+            )
+            val subLoanId = insertOrThrow(FinanceDatabase.ACCOUNTS, null, FinanceRows.account(subLoan))
+            val savedSubLoan = subLoan.copy(id = subLoanId)
+
+            val purchaseTx: FinanceTransaction = if (convertRows.isNotEmpty()) {
+                for (row in convertRows) {
+                    update(
+                        FinanceDatabase.TRANSACTIONS,
+                        ContentValues().apply {
+                            put("financed_by_account_id", subLoanId)
+                            put("updated_at", now.toStorage())
+                        },
+                        "id = ?",
+                        arrayOf(row.id.toString()),
+                    )
+                }
+                val sourceAccountId = convertRows.first().accountId
+                val conversionTransfer = FinanceTransaction(
+                    type = TransactionType.Transfer,
+                    amount = financedPrincipal,
+                    accountId = subLoanId,
+                    toAccountId = sourceAccountId,
+                    occurredAt = request.occurredAt,
+                    payee = title,
+                    note = "Converted to EMI · $title",
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                validateShape(conversionTransfer.type, conversionTransfer.amount, conversionTransfer.accountId, conversionTransfer.toAccountId, null)
+                insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(conversionTransfer))
+                convertRows.first().copy(financedByAccountId = subLoanId, updatedAt = now)
+            } else {
+                validatePerson(TransactionType.Expense, request.personId, null)
+                validatePicture(request.picture)
+                validateTags(TransactionType.Expense, request.tagIds)
+                if (request.downPayment > 0L) {
+                    val downAccount = request.downPaymentAccountId ?: funding.id!!
+                    val downTx = FinanceTransaction(
+                        type = TransactionType.Expense,
+                        amount = request.downPayment,
+                        accountId = downAccount,
+                        categoryId = category.id,
+                        occurredAt = request.occurredAt,
+                        payee = clean(request.payee) ?: title,
+                        note = joinEmiNotes("Down payment", request.note),
+                        personId = request.personId,
+                        picture = request.picture,
+                        tagIds = request.tagIds,
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                    validateShape(downTx.type, downTx.amount, downTx.accountId, null, downTx.categoryId)
+                    val downId = insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(downTx))
+                    writeTags(downId, downTx.tagIds)
+                }
+                val purchaseNote = joinEmiNotes(
+                    if (request.upfrontDiscount > 0L) "No-Cost EMI" else null,
+                    request.note,
+                )
+                val targetAccountId = if (request.recordInitialDebitOnParent) funding.id!! else subLoanId
+                val purchase = FinanceTransaction(
+                    type = TransactionType.Expense,
+                    amount = financedPrincipal,
+                    accountId = targetAccountId,
+                    categoryId = category.id,
+                    occurredAt = request.occurredAt,
+                    payee = clean(request.payee) ?: title,
+                    note = purchaseNote,
+                    personId = request.personId,
+                    picture = request.picture,
+                    tagIds = request.tagIds,
+                    financedByAccountId = subLoanId,
+                    createdAt = now,
+                    updatedAt = now,
+                )
+                validateShape(purchase.type, purchase.amount, purchase.accountId, null, purchase.categoryId)
+                val purchaseId = insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(purchase))
+                writeTags(purchaseId, purchase.tagIds)
+                if (request.recordInitialDebitOnParent) {
+                    val conversionTransfer = FinanceTransaction(
+                        type = TransactionType.Transfer,
+                        amount = financedPrincipal,
+                        accountId = subLoanId,
+                        toAccountId = funding.id!!,
+                        occurredAt = request.occurredAt,
+                        payee = title,
+                        note = "Converted to EMI · $title",
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                    validateShape(conversionTransfer.type, conversionTransfer.amount, conversionTransfer.accountId, conversionTransfer.toAccountId, null)
+                    insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(conversionTransfer))
+                }
+                purchase.copy(id = purchaseId)
+            }
+
+            if (request.processingFee > 0L || request.processingFeeTax > 0L) {
+                val feeCatId = feesCategoryOrFallback(category.id)
+                    ?: throw FinanceValidationException("Choose an expense category for the fee.")
+                if (request.processingFee > 0L) {
+                    val feeTx = FinanceTransaction(
+                        type = TransactionType.Expense,
+                        amount = request.processingFee,
+                        accountId = funding.id!!,
+                        categoryId = feeCatId,
+                        occurredAt = request.occurredAt,
+                        payee = title,
+                        note = "EMI processing fee · $title",
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                    validateShape(feeTx.type, feeTx.amount, feeTx.accountId, null, feeTx.categoryId)
+                    insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(feeTx))
+                }
+                if (request.processingFeeTax > 0L) {
+                    val feeTaxTx = FinanceTransaction(
+                        type = TransactionType.Expense,
+                        amount = request.processingFeeTax,
+                        accountId = funding.id!!,
+                        categoryId = feeCatId,
+                        occurredAt = request.occurredAt,
+                        payee = title,
+                        note = "EMI processing fee GST · $title",
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                    validateShape(feeTaxTx.type, feeTaxTx.amount, feeTaxTx.accountId, null, feeTaxTx.categoryId)
+                    insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(feeTaxTx))
+                }
+            }
+
+            val savedRule = if (request.autoRecord) {
+                val first = firstAutoEmiIndex(terms, null, now.toLocalDate())
+                val lastDay = loanOutlook(terms, financedPrincipal, first)?.payoff
+                val rule = emiRule(savedSubLoan, funding.id!!, first, lastDay, now)
+                validateShape(rule.type, rule.amount, rule.accountId, rule.toAccountId, rule.categoryId)
+                rule.copy(id = insertOrThrow(FinanceDatabase.RECURRING_RULES, null, FinanceRows.recurring(rule)))
+            } else {
+                null
+            }
+
+            PurchaseEmiResult(savedSubLoan, purchaseTx, savedRule)
+        }
+    }
+
+    /**
+     * Closes a loan or bulk-purchase EMI early in one SQL transaction: deletes any active auto-EMI rule and records the
+     * closing principal transfer plus optional accrued interest, GST, and foreclosure fee expenses.
+     */
+    suspend fun forecloseLoan(request: ForecloseLoanRequest): List<FinanceTransaction> = io {
+        if (request.principal < 0 || request.accruedInterest < 0 || request.tax < 0 || request.foreclosureFee < 0) {
+            throw FinanceValidationException("Settlement amounts can't be negative.")
+        }
+        if (request.principal == 0L && request.accruedInterest == 0L && request.tax == 0L && request.foreclosureFee == 0L) {
+            throw FinanceValidationException("Enter at least one settlement amount above zero.")
+        }
+        if (request.fromAccountId == request.loanId) {
+            throw FinanceValidationException("Pay the settlement from another account.")
+        }
+        val now = clock()
+        transaction {
+            val loan = readAccount(request.loanId) ?: throw FinanceConflictException("This loan no longer exists.")
+            if (!loan.isLoan) throw FinanceValidationException("This account isn't a loan.")
+            activeEmiRule(request.loanId)?.id?.let { ruleId ->
+                delete(FinanceDatabase.RECURRING_RULES, "id = ?", arrayOf(ruleId.toString()))
+            }
+            val fallbackInterestCat by lazy {
+                emiInterestCategoryOrFallback(
+                    query(FinanceDatabase.CATEGORIES, null, null, null, null, null, "id ASC").map(FinanceRows::toCategory),
+                )?.id
+            }
+            val interestCatId = request.interestCategoryId ?: fallbackInterestCat
+            val feeCatId = request.feeCategoryId ?: feesCategoryOrFallback(interestCatId)
+            val toInsert = buildList {
+                if (request.principal > 0L) {
+                    add(
+                        FinanceTransaction(
+                            type = TransactionType.Transfer,
+                            amount = request.principal,
+                            accountId = request.fromAccountId,
+                            toAccountId = request.loanId,
+                            occurredAt = request.at,
+                            payee = loan.name,
+                            note = "EMI closed early - principal",
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+                if (request.accruedInterest > 0L) {
+                    val cat = interestCatId ?: throw FinanceValidationException("Choose a category for the interest.")
+                    add(
+                        FinanceTransaction(
+                            type = TransactionType.Expense,
+                            amount = request.accruedInterest,
+                            accountId = request.fromAccountId,
+                            categoryId = cat,
+                            occurredAt = request.at,
+                            payee = loan.name,
+                            note = "EMI closed early - interest",
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+                if (request.tax > 0L) {
+                    val cat = interestCatId ?: throw FinanceValidationException("Choose a category for the GST.")
+                    add(
+                        FinanceTransaction(
+                            type = TransactionType.Expense,
+                            amount = request.tax,
+                            accountId = request.fromAccountId,
+                            categoryId = cat,
+                            occurredAt = request.at,
+                            payee = loan.name,
+                            note = "EMI closed early - GST",
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+                if (request.foreclosureFee > 0L) {
+                    val cat = feeCatId ?: throw FinanceValidationException("Choose a category for the foreclosure fee.")
+                    add(
+                        FinanceTransaction(
+                            type = TransactionType.Expense,
+                            amount = request.foreclosureFee,
+                            accountId = request.fromAccountId,
+                            categoryId = cat,
+                            occurredAt = request.at,
+                            payee = loan.name,
+                            note = "EMI closed early - foreclosure fee",
+                            createdAt = now,
+                            updatedAt = now,
+                        ),
+                    )
+                }
+            }
+            toInsert.map { tx ->
+                validateShape(tx.type, tx.amount, tx.accountId, tx.toAccountId, tx.categoryId)
+                tx.copy(id = insertOrThrow(FinanceDatabase.TRANSACTIONS, null, FinanceRows.transaction(tx)))
+            }
+        }
     }
 
     private fun SupportSQLiteDatabase.readAccount(id: Long): Account? =
@@ -2279,6 +2981,9 @@ class FinanceRepository(
         if (splitGroupOf(pair.expense.id!!) != null || splitGroupOf(pair.income.id!!) != null) {
             throw FinanceValidationException("A part of a split payment can't be made a transfer. Unsplit it first.")
         }
+        if (pair.expense.financedByAccountId != null) {
+            throw FinanceValidationException("A purchase on an EMI plan can't be turned into a transfer.")
+        }
         transaction {
             val updated = update(FinanceDatabase.TRANSACTIONS, FinanceRows.transaction(transfer), "id = ?", arrayOf(transfer.id.toString()))
             if (updated == 0) throw FinanceConflictException("This transaction no longer exists.")
@@ -2338,19 +3043,22 @@ class FinanceRepository(
             val dismissedRepeats = meta(DISMISSED_REPEATS)
             clearAll()
             for (b in snapshot.banks) insertOrThrow(FinanceDatabase.BANKS, null, FinanceRows.bank(b))
-            for (a in snapshot.accounts) insertOrThrow(FinanceDatabase.ACCOUNTS, null, FinanceRows.account(a))
-            // The goals refer to the accounts, so they go in after them, with their ids: a file from before goals (format 1 to 5) has none.
-            for (g in snapshot.goals) insertOrThrow(FinanceDatabase.GOALS, null, FinanceRows.goal(g))
-            for (p in snapshot.people) insertOrThrow(FinanceDatabase.PEOPLE, null, FinanceRows.person(p))
-            // The tags keep their ids, as everything here does, so the links below name them as the file does.
-            for (tag in snapshot.tags) insertOrThrow(FinanceDatabase.TAGS, null, FinanceRows.tag(tag))
-            // Parents first: a sub-category's row refers to its parent's.
+            // Parents first: a sub-category's row refers to its parent's, and accounts.loan_category_id refers to categories.
             for (c in snapshot.categories.sortedBy { it.parentId != null }) {
                 insertOrThrow(FinanceDatabase.CATEGORIES, null, FinanceRows.category(c))
             }
             // A backup that left out the default categories nothing used (see trimmedForBackup): they are the app's, and are made
             // again as it has them now - all but the ones the user had removed. A file that lists every category has none to add.
             snapshot.removedDefaults?.let { removed -> FinanceDatabase.addMissingDefaults(this, clock(), removed.toSet()) }
+            // Parent accounts before child EMI sub-loans (accounts.loan_parent_account_id self-reference).
+            for (a in snapshot.accounts.sortedBy { it.loan?.parentAccountId != null }) {
+                insertOrThrow(FinanceDatabase.ACCOUNTS, null, FinanceRows.account(a))
+            }
+            // The goals refer to the accounts, so they go in after them, with their ids: a file from before goals (format 1 to 5) has none.
+            for (g in snapshot.goals) insertOrThrow(FinanceDatabase.GOALS, null, FinanceRows.goal(g))
+            for (p in snapshot.people) insertOrThrow(FinanceDatabase.PEOPLE, null, FinanceRows.person(p))
+            // The tags keep their ids, as everything here does, so the links below name them as the file does.
+            for (tag in snapshot.tags) insertOrThrow(FinanceDatabase.TAGS, null, FinanceRows.tag(tag))
             for (r in snapshot.recurringRules) {
                 insertOrThrow(FinanceDatabase.RECURRING_RULES, null, FinanceRows.recurring(r))
             }
@@ -2402,8 +3110,8 @@ class FinanceRepository(
             FinanceDatabase.PEOPLE,
             FinanceDatabase.BUDGETS,
             FinanceDatabase.RECURRING_RULES,
-            FinanceDatabase.CATEGORIES,
             FinanceDatabase.ACCOUNTS,
+            FinanceDatabase.CATEGORIES,
             FinanceDatabase.BANKS,
             FinanceDatabase.META,
         )) {

@@ -164,18 +164,15 @@ fun billsMonth(facts: CalendarFacts, month: YearMonth): BillsMonth {
     val first = month.atDay(1)
     val last = month.atEndOfMonth()
     val from = if (month == YearMonth.from(today)) today else first
-    val spendable = spendableAccounts(facts.accounts, emptyMap())
+    val spendable = ScheduledCashflow.spendableAccountIds(facts.accounts)
     val byId = facts.accounts.associateBy { it.id }
     // The cards whose spending goes into a bill: active, with a due day.
-    val billed = facts.accounts.filter { it.kind == AccountKind.Card && !it.archived && it.dueDay != null }.mapNotNull { it.id }.toSet()
+    val billed = ScheduledCashflow.billedCardIds(facts.accounts)
 
     // Everything that moves money, up to the month's end: what a card's bill is paid by may be dated before the month.
     val money = mutableListOf<Money>()
-    for (rule in facts.rules) {
-        if (!rule.active || rule.isFinished) continue
-        for (occurrence in occurrencesUntil(rule, last)) {
-            money += Money(occurrence.toLocalDate(), CalendarRef.Rule(rule), rule.type, rule.amount, rule.accountId, rule.toAccountId, rule.payee, rule.categoryId)
-        }
+    for ((date, rule) in ScheduledCashflow.expandActiveRules(facts.rules, today, last, clampPastToToday = false)) {
+        money += Money(date, CalendarRef.Rule(rule), rule.type, rule.amount, rule.accountId, rule.toAccountId, rule.payee, rule.categoryId)
     }
     for (t in facts.upcoming) {
         val date = t.occurredAt.toLocalDate()
@@ -216,14 +213,21 @@ fun billsMonth(facts: CalendarFacts, month: YearMonth): BillsMonth {
         // What is still to pay of it counts in the window - and when it is late, whenever in the month it fell due.
         if (date >= from || b.bill.kind == BillKind.Overdue) {
             val by = if (date.isBefore(today)) today else date
-            val paid = money.filter { it.type == TransactionType.Transfer && it.toAccountId == id && !it.date.isAfter(by) }.sumOf { it.amount }
+            // A future-dated EMI conversion transfer (sub-loan -> card) is a conversion credit, not a bill payment.
+            val paid = money.filter {
+                it.type == TransactionType.Transfer &&
+                    it.toAccountId == id &&
+                    !it.date.isAfter(by) &&
+                    byId[it.accountId]?.isSubLoan != true
+            }.sumOf { it.amount }
             due += (b.bill.amount - paid).coerceAtLeast(0L)
         }
     }
 
     for (m in money) {
         if (m.date !in first..last) continue
-        val toCard = byId[m.toAccountId]?.kind == AccountKind.Card
+        val fromSubLoan = byId[m.accountId]?.isSubLoan == true
+        val toCard = !fromSubLoan && byId[m.toAccountId]?.kind == AccountKind.Card
         val ref = m.ref
         val rule = (ref as? CalendarRef.Rule)?.rule
         items += CalendarItem(
@@ -242,8 +246,10 @@ fun billsMonth(facts: CalendarFacts, month: YearMonth): BillsMonth {
         if (m.date < from) continue
         when (m.type) {
             TransactionType.Income -> comingIn += m.amount
-            TransactionType.Expense -> if (m.accountId !in billed) due += m.amount
-            TransactionType.Transfer -> if (m.toAccountId == null || m.toAccountId !in spendable) due += m.amount
+            TransactionType.Expense -> if (m.accountId !in billed && !fromSubLoan) due += m.amount
+            // A transfer out of a billed credit card (e.g. a card-funded EMI) lands on the card's bill; don't double-count it.
+            // A transfer out of a child EMI sub-loan is an EMI conversion credit, not a payment or expense.
+            TransactionType.Transfer -> if (!fromSubLoan && m.accountId !in billed && (m.toAccountId == null || m.toAccountId !in spendable)) due += m.amount
         }
     }
 

@@ -81,7 +81,7 @@ object MerchantCategories {
         Rule("Travel", "Car rental", "zoomcar", "revv"),
         Rule("Travel", null, "makemytrip", "goibibo", "cleartrip", "yatra", "ixigo", "easemytrip"),
         Rule("Bills & utilities", "DTH / cable", "tata play", "tatasky", "tata sky", "dish tv", "d2h", "sun direct", "airtel dth"),
-        Rule("Bills & utilities", "Broadband", "act fibernet", "hathway", "excitel", "jiofiber", "jio fiber", "airtel xstream", "you broadband"),
+        Rule("Bills & utilities", "Broadband", "act fibernet", "hathway", "excitel", "jiofiber", "jio fiber", "airtel xstream", "you broadband", "bsnl broadband"),
         Rule("Bills & utilities", "Mobile recharge", "airtel", "jio", "reliance jio", "vodafone", "vodafone idea", "bsnl", "mtnl"),
         Rule("Bills & utilities", "Electricity", "bescom", "tneb", "tangedco", "msedcl", "mahavitaran", "tata power", "adani electricity",
             "bses", "cesc", "torrent power", "kseb", "apspdcl", "tsspdcl", "uppcl", "pspcl", "wbsedcl", "electricity"),
@@ -142,9 +142,11 @@ object MerchantCategories {
             .flatMap { rule -> listOfNotNull(rule.parent to rule.sub, rule.orElseSub?.let { rule.parent to it }) }
             .distinct()
 
+    private val separators = Regex("""[^\p{L}\p{N}]+""")
+
     /** The words of [name], lower case, as one spaced string: "SWIGGY.IN@AXISBANK" -> " swiggy in axisbank ". */
     private fun words(name: String): String =
-        " " + name.lowercase().replace(Regex("""[^\p{L}\p{N}]+"""), " ").trim() + " "
+        " " + name.lowercase().replace(separators, " ").trim() + " "
 
     /**
      * The id of the user's category for a [type] to [payee], or null when the payee is no merchant this table knows, the

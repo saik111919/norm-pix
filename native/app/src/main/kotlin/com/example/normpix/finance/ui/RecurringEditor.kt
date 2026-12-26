@@ -125,7 +125,7 @@ fun RecurringEditorSheet(
     val controller = LocalFinance.current
     val loaded by produceState<AsyncValue<RecurringRule?>>(AsyncValue.Loading, existingId) {
         value = try {
-            AsyncValue.Data(controller.repository.recurringRules().firstOrNull { it.id == existingId })
+            AsyncValue.Data(controller.repository.recurringRule(existingId))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -205,7 +205,7 @@ private fun RecurringEditor(
         if (next != TransactionType.Expense) personId = null
         if (next == TransactionType.Transfer) {
             categoryId = null
-            if (toAccountId == null || toAccountId == accountId) toAccountId = finance.activeAccounts.firstOrNull { it.id != accountId }?.id
+            if (toAccountId == null || toAccountId == accountId) toAccountId = finance.visibleActiveAccounts.firstOrNull { it.id != accountId }?.id
         } else {
             toAccountId = null
             if (finance.category(categoryId)?.type != CategoryType.forTransaction(next)) categoryId = null
@@ -222,6 +222,7 @@ private fun RecurringEditor(
      */
     fun draft(amountMinor: Long = 1): RecurringRule {
         val now = LocalDateTime.now()
+        val isLoanEmiTransfer = isTransfer && finance.account(toAccountId)?.isLoan == true
         val base = RecurringRule(
             id = existing?.id,
             type = type,
@@ -229,7 +230,7 @@ private fun RecurringEditor(
             accountId = accountId ?: 0,
             toAccountId = if (isTransfer) toAccountId else null,
             categoryId = if (isTransfer) null else categoryId,
-            payee = if (isTransfer) null else payee,
+            payee = if (isTransfer && !isLoanEmiTransfer) null else payee,
             note = note,
             frequency = frequency,
             interval = interval,
@@ -325,7 +326,9 @@ private fun RecurringEditor(
         }
     }
 
-    val accounts = finance.accounts.filter { !it.archived || it.id == accountId || it.id == toAccountId }
+    val accounts = finance.accounts.filter {
+        (!it.archived && !it.isSubLoan) || it.id == accountId || it.id == toAccountId
+    }
     val categories = finance.categories.filter { it.type == CategoryType.forTransaction(type) && (!it.archived || it.id == categoryId) }
     // The sheet wears the colour of the category chosen; with none (or a transfer), of the account's card; else the app's own.
     ProvideArtworkSeed(artworkSeedOf(finance.category(categoryId), null, accountArtworkSeed(accountId)))
@@ -344,6 +347,7 @@ private fun RecurringEditor(
         saveLabel = if (isEditing) "Save changes" else "Save recurring ${type.label.lowercase()}",
         onSave = ::save,
         saving = saving,
+        errorText = formError,
         saveColors = ButtonDefaults.buttonColors(containerColor = role.color, contentColor = role.onColor),
         actions = {
             if (isEditing) {
@@ -515,10 +519,6 @@ private fun RecurringEditor(
             colors = typedFieldColors(),
             shape = TonalFieldShape,
         )
-        formError?.let {
-            Spacer(Modifier.height(AppSpacing.lg))
-            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-        }
     }
 
     if (pickingStart) {
@@ -526,7 +526,8 @@ private fun RecurringEditor(
             initial = start.toLocalDate(),
             onPicked = { date ->
                 pickingStart = false
-                start = date.atStartOfDay()
+                // Preserve the time of day (e.g. 09:00 for auto-EMI rules) instead of resetting it to midnight.
+                start = LocalDateTime.of(date, start.toLocalTime())
                 // An end can't come before the first payment.
                 ends = ends.notBefore(date)
             },

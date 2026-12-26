@@ -31,11 +31,25 @@ class RemindersDatabase(context: Context, name: String? = DB_NAME, engine: Datab
         context.applicationContext,
         name,
         object : SupportSQLiteOpenHelper.Callback(VERSION) {
+            override fun onConfigure(db: SupportSQLiteDatabase) {
+                if (name != null) {
+                    runCatching { db.enableWriteAheadLogging() }
+                    if (!db.isReadOnly) {
+                        runCatching { db.query("PRAGMA synchronous = NORMAL").use { it.moveToFirst() } }
+                    }
+                }
+                if (!db.isReadOnly) {
+                    runCatching { db.query("PRAGMA temp_store = MEMORY").use { it.moveToFirst() } }
+                }
+            }
+
             override fun onCreate(db: SupportSQLiteDatabase) = create(db)
 
             override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = upgrade(db, oldVersion)
         },
-    )
+    ).apply {
+        if (name != null) setWriteAheadLoggingEnabled(true)
+    }
 
     /** The database, opened - and made, or brought up to this version - the first time it is asked for. */
     val writableDatabase: SupportSQLiteDatabase get() = helper.writableDatabase

@@ -21,40 +21,42 @@ object StatementAmounts {
      */
     fun parse(cell: String, decimals: Int = 2): StatementAmount? {
         var text = cell.trim()
-        if (text.isEmpty()) return null
+        // No amount within the ledger's limit needs a long cell. Bound the work of removing wrappers.
+        if (text.isEmpty() || text.length > 64) return null
         var negative = false
+        var signed = false
+        var currency = false
         var side: StatementSide? = null
         if (text.startsWith("(") && text.endsWith(")")) {
             negative = true
+            signed = true
             text = text.substring(1, text.length - 1).trim()
         }
         // What can wrap the figure - a sign, a currency, a Dr or Cr - in any order: peeled off until nothing more comes off.
-        var changed = true
-        while (changed && text.isNotEmpty()) {
-            changed = false
-            val before = text
-            if (text.first() in MINUS) {
-                negative = true
-                text = text.substring(1).trim()
-            } else if (text.last() in MINUS) {
-                negative = true
-                text = text.substring(0, text.length - 1).trim()
+        while (text.isNotEmpty()) {
+            val leading = text.first() in MINUS || text.first() == '+'
+            if (leading || text.last() in MINUS) {
+                if (signed) return null
+                signed = true
+                negative = text.first() != '+'
+                text = (if (leading) text.drop(1) else text.dropLast(1)).trim()
+                continue
             }
-            if (text.startsWith("+")) text = text.substring(1).trim()
-            currencyStart.find(text)?.let { text = text.substring(it.value.length).trim() }
-            currencyEnd.find(text)?.let { text = text.substring(0, text.length - it.value.length).trim() }
-            sideStart.find(text)?.let {
-                side = sideOf(it.groupValues[1])
-                text = text.substring(it.value.length).trim()
+            val mark = currencyStart.find(text) ?: currencyEnd.find(text)
+            if (mark != null) {
+                if (currency) return null
+                currency = true
+                text = text.removeRange(mark.range).trim()
+                continue
             }
-            sideEnd.find(text)?.let {
-                side = sideOf(it.groupValues[1])
-                text = text.substring(0, text.length - it.value.length).trim()
-            }
-            if (text != before) changed = true
+            val direction = sideStart.find(text) ?: sideEnd.find(text) ?: break
+            if (side != null) return null
+            side = sideOf(direction.groupValues[1])
+            text = text.removeRange(direction.range).trim()
         }
-        if (text.isEmpty()) return null
-        val minor = parseMinorUnits(decimalPoint(text), decimals) ?: return null
+        val number = decimalPoint(text)
+        if (!figure.matches(number)) return null
+        val minor = parseMinorUnits(number, decimals) ?: return null
         return StatementAmount(minor, negative, side)
     }
 
@@ -77,9 +79,13 @@ object StatementAmounts {
         if (comma < 0 || comma < text.lastIndexOf('.')) return text
         val after = text.substring(comma + 1).trim()
         if (after.length !in 1..2 || !after.all(Char::isDigit)) return text
-        return text.substring(0, comma).replace(".", "").replace(",", "") + "." + after
+        val whole = text.substring(0, comma)
+        // A dot here can only be a thousands separator. Keep grouping visible until it is checked.
+        if ('.' in whole && ',' in whole) return text
+        return whole.replace('.', ',') + "." + after
     }
 
+    private val figure = Regex("""(?:\d+|\d{1,3}(?:[, ]\d{3})+|\d{1,2}(?:[, ]\d{2})+[, ]\d{3})?(?:\.\d+)?""")
     private val MINUS = charArrayOf('-', '−', '–')
     private val NONE = setOf("NA", "N/A", "NIL", "NULL")
     private val currencyStart = Regex("""(?i)^(?:rs\.?|inr|₹)\s*""")

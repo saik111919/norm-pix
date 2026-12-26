@@ -98,24 +98,29 @@ object StatementDates {
      * when no date tells them apart the Indian, day-first reading is taken.
      */
     fun detect(cells: List<String>, today: LocalDate): DateDetection {
-        val texts = cells.map { it.trim() }.filter { it.isNotEmpty() }
-        val counts = StatementDateFormat.entries.associateWith { format -> texts.count { format.parse(it, today) != null } }
+        // A statement often has many rows per day. Check each distinct date once per format, keeping
+        // its frequency so the winning format still reflects all the records.
+        val frequencies = cells.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+        val texts = frequencies.keys
+        val counts = StatementDateFormat.entries.associateWith { format ->
+            frequencies.entries.sumOf { (text, count) -> if (format.parse(text, today) != null) count else 0 }
+        }
         val best = counts.values.maxOrNull() ?: 0
         val candidates = counts.filterValues { it > 0 }.entries.sortedByDescending { it.value }.map { it.key }
         if (best == 0) return DateDetection(null, emptyList(), ambiguous = false, samples = emptyList())
         val top = counts.filterValues { it == best }.keys
         val both = StatementDateFormat.DaySlashMonth in top && StatementDateFormat.MonthSlashDay in top
         if (both) {
-            val samples = texts.mapNotNull { text ->
+            val samples = texts.asSequence().mapNotNull { text ->
                 val dayFirst = StatementDateFormat.DaySlashMonth.parse(text, today)?.date
                 val monthFirst = StatementDateFormat.MonthSlashDay.parse(text, today)?.date
                 if (dayFirst != null && monthFirst != null && dayFirst != monthFirst) AmbiguousDate(text, dayFirst, monthFirst) else null
-            }.distinctBy { it.text }
-            val sameCells = texts.all { text ->
+            }.take(SAMPLES).toList()
+            val sameCells = samples.isEmpty() && texts.all { text ->
                 StatementDateFormat.DaySlashMonth.parse(text, today) == StatementDateFormat.MonthSlashDay.parse(text, today)
             }
             // Fitting the same cells but reading them differently, or fitting different cells: the user decides.
-            if (!sameCells) return DateDetection(null, candidates, ambiguous = true, samples = samples.take(SAMPLES))
+            if (!sameCells) return DateDetection(null, candidates, ambiguous = true, samples = samples)
         }
         val format = top.firstOrNull { it == StatementDateFormat.DaySlashMonth } ?: top.first()
         return DateDetection(format, candidates, ambiguous = false, samples = emptyList())

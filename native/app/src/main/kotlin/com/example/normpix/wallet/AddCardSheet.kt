@@ -205,57 +205,52 @@ fun AddCardSheet(initial: StoredCard?, onDone: (StoredCard?) -> Unit, tapped: Pa
     val expectedDigits = IndianBankCardLength.digitsFor(bankName)
     val maxDigits = expectedDigits ?: 19
 
-    var photoTarget by remember { mutableStateOf<File?>(null) }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
-        val photo = photoTarget
-        photoTarget = null
-        if (photo == null || scanner == null) return@rememberLauncherForActivityResult
-        if (!taken) {
-            // The user cancelled the camera - not an error, nothing to say.
-            scanner.discard(photo)
-            scanning = false
-            return@rememberLauncherForActivityResult
-        }
-        scope.launch {
-            try {
-                val scanned = scanner.read(photo)
-                if (scanned.isEmpty) {
-                    scanMessage = StatusTone.Warning to "Couldn't find card details in that photo. Enter them below."
-                } else {
-                    scanned.cardNumber?.let { number = digitsOnly(it, 19) }
-                    scanned.cardholderName?.let { name = it }
-                    scanned.expiryMonth?.let { month = it }
-                    scanned.expiryYear?.let { year = it }
-                    scanMessage = StatusTone.Success to "Filled from the scan. Check the details before saving."
-                    haptics.success()
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: CardScanException) {
-                scanMessage = StatusTone.Error to (e.message ?: "Couldn't read that photo.")
-            } finally {
+    val launchCamera = rememberCameraCapture(
+        lock = container.lock,
+        newTarget = { scanner!!.newPhotoTarget() },
+        onCaptured = { photo, _ ->
+            if (scanner == null) {
+                photo.delete()
                 scanning = false
+                return@rememberCameraCapture
             }
-        }
-    }
-
-    fun scan() {
-        val s = scanner ?: return
-        scanning = true
-        scanMessage = null
-        val (file, uri) = s.newPhotoTarget()
-        photoTarget = file
-        try {
-            // A trip to the camera app isn't "leaving" NormPix: don't re-lock under the open form.
-            container.lock.expectExternalActivity()
-            camera.launch(uri)
-        } catch (_: Exception) {
-            container.lock.cancelExternalActivity()
-            s.discard(file)
-            photoTarget = null
+            scope.launch {
+                try {
+                    val scanned = scanner.read(photo)
+                    if (scanned.isEmpty) {
+                        scanMessage = StatusTone.Warning to "Couldn't find card details in that photo. Enter them below."
+                    } else {
+                        scanned.cardNumber?.let { number = digitsOnly(it, 19) }
+                        scanned.cardholderName?.let { name = it }
+                        scanned.expiryMonth?.let { month = it }
+                        scanned.expiryYear?.let { year = it }
+                        scanMessage = StatusTone.Success to "Filled from the scan. Check the details before saving."
+                        haptics.success()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: CardScanException) {
+                    scanMessage = StatusTone.Error to (e.message ?: "Couldn't read that photo.")
+                } finally {
+                    scanning = false
+                }
+            }
+        },
+        onCancelled = { photo ->
+            scanner?.discard(photo) ?: photo.delete()
+            scanning = false
+        },
+        onLaunchError = {
             scanning = false
             scanMessage = StatusTone.Error to "Could not open the camera on this device."
-        }
+        },
+    )
+
+    fun scan() {
+        if (scanner == null) return
+        scanning = true
+        scanMessage = null
+        launchCamera()
     }
 
     /** Fills the form from an NFC tap: everything from a phone sharing a card, only what a bank card's chip publishes otherwise. */

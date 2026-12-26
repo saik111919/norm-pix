@@ -123,7 +123,8 @@ fun checkLedger(
     val cardBills = transactions.mapNotNull { t ->
         // A part of a split payment is one of several rows of a bill that has been shared out: turning it into a transfer would leave the
         // rest of the payment wrong, so it is never offered.
-        if (t.splitGroup != null) return@mapNotNull null
+        // A purchase financed by an EMI sub-loan belongs to that EMI plan and cannot be turned into a card-bill transfer.
+        if (t.splitGroup != null || t.financedByAccountId != null) return@mapNotNull null
         if (t.type != TransactionType.Expense) return@mapNotNull null
         val text = listOfNotNull(t.payee, t.note, byId[t.categoryId]?.name).joinToString(" ")
         cardBillTarget(text, accounts, paidFrom = t.accountId, bankKeyIn = bankKeyIn)?.let { CardBillExpense(t, it) }
@@ -152,6 +153,7 @@ fun checkLedger(
     val brokenSplits = brokenSplitGroups(transactions)
 
     val archived = accounts.mapNotNull { a ->
+        if (a.isSubLoan) return@mapNotNull null
         val id = a.id ?: return@mapNotNull null
         val balance = balances[id] ?: 0L
         if (a.archived && balance != 0L) ArchivedBalance(a, balance) else null
@@ -195,10 +197,12 @@ private data class DuplicateKey(
  */
 private fun pairSelfTransfers(transactions: List<FinanceTransaction>, accounts: Map<Long?, Account>): List<SelfTransferPair> {
     // A repeating payment's entry is what it says it is (a salary in, the rent out), however its amount matches another's.
-    // (And a part of a split payment is one of several rows of a bill: making it a transfer would leave the payment wrong.)
+    // (And a part of a split payment is one of several rows of a bill: making it a transfer would leave the payment wrong.
+    // Financed purchases and child EMI sub-loan entries belong to an EMI plan and must never be paired as self-transfers.)
     fun eligible(t: FinanceTransaction) =
-        accounts[t.accountId]?.let { it.kind != AccountKind.Cash } == true && t.personId == null && t.recurringId == null &&
-            t.splitGroup == null
+        accounts[t.accountId]?.let { it.kind != AccountKind.Cash && !it.isSubLoan } == true &&
+            (t.toAccountId == null || accounts[t.toAccountId]?.isSubLoan != true) &&
+            t.personId == null && t.recurringId == null && t.splitGroup == null && t.financedByAccountId == null
     val incomes = transactions.filter { it.type == TransactionType.Income && eligible(it) }.groupBy { it.amount }
     val used = mutableSetOf<Long?>()
     val pairs = mutableListOf<SelfTransferPair>()

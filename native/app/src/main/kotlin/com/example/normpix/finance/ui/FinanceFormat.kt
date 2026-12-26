@@ -18,25 +18,20 @@ import com.example.normpix.finance.domain.MoneyFormatter
 import com.example.normpix.finance.domain.MonthKey
 import com.example.normpix.finance.domain.RecurrenceFrequency
 import com.example.normpix.finance.domain.TransactionType
-import com.example.normpix.finance.domain.startOfDay
+import com.example.normpix.finance.domain.label as domainLabel
+import com.example.normpix.finance.domain.unit as domainUnit
 import com.example.normpix.ui.theme.StatusTone
 import com.example.normpix.ui.theme.resolve
 import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
-import java.time.temporal.ChronoUnit
-import java.util.Locale
 
 /*
  * Shared finance text formatting, so every screen phrases amounts, dates and
- * transaction types the same way.
+ * transaction types the same way. Pure formatters live in `finance/domain/DateLabels.kt`
+ * and are forwarded here so existing UI callers remain source-compatible.
  */
 
 val TransactionType.label: String
-    get() = when (this) {
-        TransactionType.Expense -> "Expense"
-        TransactionType.Income -> "Income"
-        TransactionType.Transfer -> "Transfer"
-    }
+    get() = domainLabel
 
 val TransactionType.icon: ImageVector
     get() = when (this) {
@@ -83,7 +78,7 @@ fun spokenAmount(money: MoneyFormatter, type: TransactionType, amount: Long): St
     "${type.label.lowercase()} of ${money.format(amount)}"
 
 /** Tabular figures keep columns of amounts aligned. */
-const val TABULAR_FIGURES = "tnum"
+const val TABULAR_FIGURES = com.example.normpix.ui.theme.TABULAR_FIGURES
 
 /**
  * The amount of a transaction, styled by type. Color is only a secondary cue
@@ -113,26 +108,13 @@ fun TransactionAmount(
     )
 }
 
-private fun fmt(pattern: String) = DateTimeFormatter.ofPattern(pattern, Locale.getDefault())
-
 /** Group header for a day in the transaction timeline. */
-fun dayHeading(day: LocalDateTime, now: LocalDateTime = LocalDateTime.now()): String {
-    val today = startOfDay(now).toLocalDate()
-    val target = startOfDay(day).toLocalDate()
-    val diff = ChronoUnit.DAYS.between(target, today)
-    return when {
-        diff == 0L -> "Today"
-        diff == 1L -> "Yesterday"
-        diff == -1L -> "Tomorrow"
-        diff in 2..6 -> fmt("EEEE").format(day)
-        target.year == today.year -> fmt("EEE, d MMM").format(day)
-        else -> fmt("EEE, d MMM yyyy").format(day)
-    }
-}
+fun dayHeading(day: LocalDateTime, now: LocalDateTime = LocalDateTime.now()): String =
+    com.example.normpix.finance.domain.dayHeading(day, now)
 
 /** "12 Sep" (or "12 Sep 2025" outside the current year). */
 fun shortDate(day: LocalDateTime, now: LocalDateTime = LocalDateTime.now()): String =
-    if (day.year == now.year) fmt("d MMM").format(day) else fmt("d MMM yyyy").format(day)
+    com.example.normpix.finance.domain.shortDate(day, now)
 
 /** "12 Sep, 6:30 PM" using the device's 12/24-hour preference. */
 @Composable
@@ -142,38 +124,25 @@ fun dateTimeLabel(moment: LocalDateTime): String {
 }
 
 fun dateTimeLabel(moment: LocalDateTime, is24Hour: Boolean): String =
-    "${shortDate(moment)}, ${timeLabel(moment, is24Hour)}"
+    com.example.normpix.finance.domain.dateTimeLabel(moment, is24Hour)
 
 fun timeLabel(moment: LocalDateTime, is24Hour: Boolean): String =
-    fmt(if (is24Hour) "HH:mm" else "h:mm a").format(moment)
+    com.example.normpix.finance.domain.timeLabel(moment, is24Hour)
 
 /** "September" for the current year, "September 2025" otherwise. */
 fun monthLabel(month: MonthKey, now: LocalDateTime = LocalDateTime.now()): String =
-    if (month.year == now.year) fmt("MMMM").format(month.start) else fmt("MMMM yyyy").format(month.start)
+    com.example.normpix.finance.domain.monthLabel(month, now)
 
-fun monthLabelFull(month: MonthKey): String = fmt("MMMM yyyy").format(month.start)
+fun monthLabelFull(month: MonthKey): String = com.example.normpix.finance.domain.monthLabelFull(month)
 
-fun monthShort(month: MonthKey): String = fmt("MMM").format(month.start)
+fun monthShort(month: MonthKey): String = com.example.normpix.finance.domain.monthShort(month)
 
 val RecurrenceFrequency.label: String
-    get() = when (this) {
-        RecurrenceFrequency.Daily -> "Daily"
-        RecurrenceFrequency.Weekly -> "Weekly"
-        RecurrenceFrequency.Monthly -> "Monthly"
-        RecurrenceFrequency.Yearly -> "Yearly"
-    }
+    get() = domainLabel
 
 /** "day" / "days", etc. */
-fun RecurrenceFrequency.unit(count: Int): String {
-    val singular = when (this) {
-        RecurrenceFrequency.Daily -> "day"
-        RecurrenceFrequency.Weekly -> "week"
-        RecurrenceFrequency.Monthly -> "month"
-        RecurrenceFrequency.Yearly -> "year"
-    }
-    return if (count == 1) singular else "${singular}s"
-}
+fun RecurrenceFrequency.unit(count: Int): String = domainUnit(count)
 
 /** "Monthly", or "Every 2 weeks". */
 fun scheduleLabel(frequency: RecurrenceFrequency, interval: Int): String =
-    if (interval <= 1) frequency.label else "Every $interval ${frequency.unit(interval)}"
+    com.example.normpix.finance.domain.scheduleLabel(frequency, interval)

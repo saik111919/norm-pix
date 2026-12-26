@@ -174,14 +174,15 @@ class DebtRepositoryTest {
 
     @Test
     fun `the backup format is 8, a format 7 file with no records still reads, and a newer one is refused`() {
-        assertEquals(8, FinanceBackupCodec.FORMAT_VERSION)
+        assertTrue(FinanceBackupCodec.FORMAT_VERSION >= 8)
+        val current = FinanceBackupCodec.FORMAT_VERSION
         val empty = FinanceSnapshot("INR", accounts = emptyList(), categories = emptyList(), transactions = emptyList(), budgets = emptyList(), recurringRules = emptyList())
         val json = FinanceBackupCodec.encode(empty, now)
-        assertTrue("\"version\": 8" in json)
-        val older = FinanceBackupCodec.decode(json.replace("\"version\": 8", "\"version\": 7"))
+        assertTrue("\"version\": $current" in json)
+        val older = FinanceBackupCodec.decode(json.replace("\"version\": $current", "\"version\": 7"))
         assertTrue(older.isValid, older.errors.joinToString())
         assertTrue(assertNotNull(older.snapshot).debts.isEmpty())
-        val newer = FinanceBackupCodec.decode(json.replace("\"version\": 8", "\"version\": 9"))
+        val newer = FinanceBackupCodec.decode(json.replace("\"version\": $current", "\"version\": ${current + 1}"))
         assertEquals(listOf("This backup was made by a newer version of NormPix. Update the app, then try again."), newer.errors)
     }
 

@@ -2,14 +2,16 @@ package com.example.normpix.ui.components
 
 import android.os.Build
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlurEffect
@@ -25,8 +27,9 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.dp
 import com.example.normpix.navigation.LocalAppPreferences
+import com.example.normpix.settings.AppPrefsState
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.ui.theme.AppFrostedTokens
 import kotlin.math.roundToInt
 
@@ -47,6 +50,21 @@ private fun Outline.toPath(): Path = when (this) {
 class FrostedBackdrop internal constructor(internal val layer: GraphicsLayer) {
     /** Where the source sits in the window; a bar's offset from it says which part of the page lies behind the bar. */
     internal var origin by mutableStateOf(Offset.Zero)
+
+    /**
+     * Active glass consumers ([frostedGlass] / [FooterBlur]) reading [layer]. When zero (blur off, unavailable, or no
+     * floating glass over this page), [frostedSource] draws directly without recording an offscreen copy every frame.
+     */
+    internal var consumers by mutableIntStateOf(0)
+        private set
+
+    internal fun attach() {
+        consumers++
+    }
+
+    internal fun detach() {
+        consumers = (consumers - 1).coerceAtLeast(0)
+    }
 }
 
 @Composable
@@ -69,14 +87,19 @@ fun rememberFrostedChrome(
     backdrop: FrostedBackdrop? = LocalFrostedBackdrop.current,
     blurAvailable: Boolean = rememberWindowBlurAvailable(),
 ): Boolean {
-    val enabled = (LocalAppPreferences.current?.state?.collectAsState()?.value?.sheetBlurEnabled ?: true) && LocalPageBehindToBlur.current
+    val sheetBlur = LocalAppPreferences.current?.collectPreference(AppPrefsState::sheetBlurEnabled)?.value ?: true
+    val enabled = sheetBlur && LocalPageBehindToBlur.current
     return enabled && backdrop != null && blurAvailable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 }
 
-/** Marks this as what glass bars blur: it draws as usual and records what it drew for them. */
+/** Marks this as what glass bars blur: it draws as usual and records what it drew whenever a glass consumer is active. */
 fun Modifier.frostedSource(backdrop: FrostedBackdrop): Modifier = this
     .onGloballyPositioned { backdrop.origin = it.positionInWindow() }
     .drawWithContent {
+        if (backdrop.consumers <= 0) {
+            drawContent()
+            return@drawWithContent
+        }
         backdrop.layer.record { this@drawWithContent.drawContent() }
         drawLayer(backdrop.layer)
     }
@@ -93,19 +116,32 @@ fun Modifier.frostedGlass(
     blurAvailable: Boolean = rememberWindowBlurAvailable(),
 ): Modifier {
     if (backdrop == null || !rememberFrostedChrome(backdrop, blurAvailable)) return this
+    DisposableEffect(backdrop) {
+        backdrop.attach()
+        onDispose { backdrop.detach() }
+    }
     // One layer per bar, the bar's own size: the blur only ever works on that much, however big the page is.
     val blurred = rememberGraphicsLayer()
     var position by remember { mutableStateOf(Offset.Zero) }
     return this
         .onGloballyPositioned { position = it.positionInWindow() }
-        .drawWithContent {
-            val behind = position - backdrop.origin
+        .drawWithCache {
+            val width = size.width.roundToInt()
+            val height = size.height.roundToInt()
+            val recordSize = IntSize(width, height)
             val radius = AppFrostedTokens.chromeBlurRadius.toPx()
-            blurred.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
-            blurred.record(size = IntSize(size.width.roundToInt(), size.height.roundToInt())) {
-                translate(-behind.x, -behind.y) { drawLayer(backdrop.layer) }
+            val effect = if (radius >= 1f) BlurEffect(radius, radius, TileMode.Clamp) else null
+            val clip = if (width > 0 && height > 0) shape.createOutline(size, layoutDirection, this).toPath() else null
+            blurred.renderEffect = effect
+            onDrawWithContent {
+                if (clip != null) {
+                    val behind = position - backdrop.origin
+                    blurred.record(size = recordSize) {
+                        translate(-behind.x, -behind.y) { drawLayer(backdrop.layer) }
+                    }
+                    clipPath(clip) { drawLayer(blurred) }
+                }
+                drawContent()
             }
-            clipPath(shape.createOutline(size, layoutDirection, this).toPath()) { drawLayer(blurred) }
-            drawContent()
         }
 }

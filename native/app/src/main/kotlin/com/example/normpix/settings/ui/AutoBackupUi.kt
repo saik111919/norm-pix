@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.EventRepeat
@@ -24,6 +25,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -312,6 +314,9 @@ internal class AutoBackupFlows(
 internal fun AutoBackupSection(prefs: AppPrefsState, flows: AutoBackupFlows, busy: String?, run: (String, suspend () -> Unit) -> Unit) {
     val on = prefs.autoBackupEnabled && prefs.autoBackupFolder.isNotEmpty()
     val idle = busy == null
+    val container = com.example.normpix.navigation.LocalAppContainer.current
+    val passesState by container.passes.state.collectAsState()
+    val hasPasses = (passesState as? com.example.normpix.wallet.passes.PassesState.Ready)?.passes?.isNotEmpty() == true
     val cloud = "Nothing is sent anywhere by NormPix; if you pick a folder of a cloud app (Google Drive, say), that app may upload the locked file."
     ListSection(
         title = "Automatic backup",
@@ -370,11 +375,11 @@ internal fun AutoBackupSection(prefs: AppPrefsState, flows: AutoBackupFlows, bus
                 leading = { SettingsLeadingIcon(Icons.Outlined.EventRepeat, SettingsRowEmoji.CALENDAR) },
             )
         }
-        // With Store cards off there are none to include (Settings > Wallet & Cards).
-        if (prefs.walletCardsEnabled) {
+        // With Store cards off there are no payment cards, though loyalty and gift cards can still be included if any exist.
+        if (prefs.walletCardsEnabled || hasPasses) {
             item {
                 SwitchRow(
-                    headline = "Include saved cards",
+                    headline = if (prefs.walletCardsEnabled) "Include saved cards" else "Include loyalty and gift cards",
                     supporting = if (prefs.autoBackupCards) "Locked with the automatic backup password" else "Left out of automatic backups",
                     checked = prefs.autoBackupCards,
                     enabled = idle,
@@ -382,6 +387,16 @@ internal fun AutoBackupSection(prefs: AppPrefsState, flows: AutoBackupFlows, bus
                     leading = { SettingsLeadingIcon(Icons.Outlined.CreditCard, SettingsRowEmoji.CARD) },
                 )
             }
+        }
+        item {
+            SwitchRow(
+                headline = "Include ID photos & scans",
+                supporting = "Encrypted copies of identity card photos and PDF scans. Larger backup files.",
+                checked = prefs.autoBackupVault,
+                enabled = idle,
+                onCheckedChange = container.preferences::setAutoBackupVault,
+                leading = { SettingsLeadingIcon(Icons.Outlined.Badge, SettingsRowEmoji.STACK) },
+            )
         }
         item {
             ListRow(
@@ -454,7 +469,6 @@ internal fun AutoBackupPasswordSheet(forChange: Boolean, folderName: String, onD
         if (problem == null) onDone(password.toCharArray())
     }
 
-    val transformation = if (visible) VisualTransformation.None else PasswordVisualTransformation()
     EditorSheet(
         title = if (forChange) "Change the backup password" else "Set the backup password",
         subtitle = if (forChange) "For the automatic backups from now on" else "Backups go to ${folderName.ifEmpty { "the folder you picked" }}",
@@ -462,39 +476,30 @@ internal fun AutoBackupPasswordSheet(forChange: Boolean, folderName: String, onD
         onSave = ::submit,
         errorText = problem,
     ) {
-        OutlinedTextField(
+        TonalPasswordField(
             value = password,
             onValueChange = {
                 password = it
                 problem = null
             },
-            modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDataType = ContentDataType.None },
-            label = { Text("Password") },
-            singleLine = true,
-            visualTransformation = transformation,
-            trailingIcon = {
-                IconButton(onClick = { visible = !visible }) {
-                    Icon(
-                        if (visible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                        contentDescription = if (visible) "Hide password" else "Show password",
-                    )
-                }
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Next),
+            modifier = Modifier.focusRequester(focus),
+            label = "Password",
+            visible = visible,
+            onToggleVisible = { visible = !visible },
+            imeAction = ImeAction.Next,
             isError = problem != null && problem != AUTO_MISMATCH,
         )
         Spacer(Modifier.height(AppSpacing.md))
-        OutlinedTextField(
+        TonalPasswordField(
             value = again,
             onValueChange = {
                 again = it
                 problem = null
             },
-            modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
-            label = { Text("Password again") },
-            singleLine = true,
-            visualTransformation = transformation,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            label = "Password again",
+            visible = visible,
+            onToggleVisible = { visible = !visible },
+            imeAction = ImeAction.Done,
             isError = problem == AUTO_MISMATCH,
         )
         Spacer(Modifier.height(AppSpacing.md))

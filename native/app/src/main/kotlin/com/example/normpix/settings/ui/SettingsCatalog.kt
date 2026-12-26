@@ -146,6 +146,7 @@ object SettingsCatalog {
         SettingsEntry("Import a bank statement", SettingsPage.Data, listOf("import", "csv", "bank statement", "statement", "excel", "spreadsheet", "upload transactions", "import transactions", "passbook", "bank file", "transactions file")),
         SettingsEntry("Reminders backup", SettingsPage.Data, listOf("reminders backup", "backup reminders", "export reminders", "restore reminders", "import reminders")),
         SettingsEntry("Automatic backup", SettingsPage.Data, listOf("automatic backup", "auto backup", "autobackup", "back up automatically", "scheduled backup", "schedule", "daily", "weekly", "monthly", "backup folder", "folder", "drive", "google drive", "cloud", "backup password", "locked backup")),
+        SettingsEntry("Include ID photos & scans", SettingsPage.Data, listOf("id photos", "id scans", "identity vault", "vault backup", "pdf scans", "documents", "auto backup vault", "automatic backup", "encrypted id")),
 
         // Wallet
         SettingsEntry("Store cards", SettingsPage.Wallet, listOf("store cards", "don't store cards", "dont store cards", "do not store cards", "delete cards", "delete all cards", "remove cards", "erase cards", "no cards", "save cards", "card vault", "wallet cards", "accounts only")),

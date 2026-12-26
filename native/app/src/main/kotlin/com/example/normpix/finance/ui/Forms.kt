@@ -586,8 +586,9 @@ fun AccountFormSheet(
                 try {
                     val saved = controller.saveAccount(draft)
                     val wasDefault = finance.defaultAccountId == saved.id
-                    if (makeDefault != wasDefault) {
-                        controller.setDefaultAccountId(if (makeDefault) saved.id else null)
+                    val wantDefault = makeDefault && !saved.isLoan
+                    if (wantDefault != wasDefault) {
+                        controller.setDefaultAccountId(if (wantDefault) saved.id else null)
                     }
                     // The loan is saved whatever happens here; its page offers the switch again if this could not be done.
                     if (existing == null && saved.isLoan && autoEmi && emiSource?.id != null && saved.id != null) {
@@ -842,12 +843,13 @@ fun AccountFormSheet(
 
         SwitchRow(
             title = "Default account",
-            checked = makeDefault,
+            checked = makeDefault && !isLoan,
             onChange = {
                 haptics.selection()
                 makeDefault = it
             },
-            subtitle = "Pre-selected when you add a transaction",
+            subtitle = if (isLoan) "A loan can't be the default spending account" else "Pre-selected when you add a transaction",
+            enabled = !isLoan,
         )
     }
 }

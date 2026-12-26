@@ -41,6 +41,11 @@ import com.example.normpix.wallet.passes.PassCodeFormat
 import com.example.normpix.wallet.passes.PassKind
 import com.example.normpix.wallet.passes.PassesController
 import com.example.normpix.wallet.passes.StoredPass
+import com.example.normpix.wallet.vault.IdentitiesController
+import com.example.normpix.wallet.vault.IdentityKind
+import com.example.normpix.wallet.vault.InMemoryIdentityVault
+import com.example.normpix.wallet.vault.InMemoryVaultMediaStore
+import com.example.normpix.wallet.vault.StoredIdentity
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -121,6 +126,8 @@ class DummyData private constructor(
         // The sample passes are in memory only, as its cards are; reading a code from a picture is the app's, not the data's.
         passes = PassesController(InMemoryPassVault()),
         passScanner = real.passScanner,
+        // Sample identity cards stay in memory only, never touching the user's encrypted vault.
+        identities = IdentitiesController(InMemoryIdentityVault(), InMemoryVaultMediaStore()),
     )
 
     /** Drops the sample set and frees its stores, its pictures too. */
@@ -176,6 +183,7 @@ class DummyData private constructor(
                 data.container.reminders.load()
                 data.container.cards.load()
                 data.container.passes.load()
+                data.container.identities.load()
             } catch (e: CancellationException) {
                 data.close()
                 throw e
@@ -211,6 +219,37 @@ class DummyData private constructor(
             writeReminders(ReminderDao(data.remindersDatabase, dispatcher = data.remindersDispatcher))
             data.container.vault.saveCards(cards())
             for (pass in passes()) data.container.passes.add(pass)
+            for (identity in identities()) data.container.identities.add(identity)
+        }
+
+        /** Two synthetic sample identity cards for Wallet > Passes & IDs (made-up numbers only). */
+        private fun identities(): List<StoredIdentity> {
+            val at = now.minusDays(30)
+            return listOf(
+                StoredIdentity(
+                    id = "dummy-pan",
+                    kind = IdentityKind.Pan,
+                    title = "PAN Card",
+                    holderName = "ANANYA RAO",
+                    number = "ABCDE1234F",
+                    issuer = "Income Tax Department",
+                    colorIndex = 2,
+                    createdAt = at,
+                    updatedAt = at,
+                ),
+                StoredIdentity(
+                    id = "dummy-passport",
+                    kind = IdentityKind.Passport,
+                    title = "Indian Passport",
+                    holderName = "ANANYA RAO",
+                    number = "Z00001234",
+                    issuer = "Republic of India",
+                    expiry = now.toLocalDate().plusMonths(4),
+                    colorIndex = 0,
+                    createdAt = at,
+                    updatedAt = at,
+                ),
+            )
         }
 
         /** Two passes to show the Wallet's loyalty and gift cards: made-up numbers, as every sample is. */

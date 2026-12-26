@@ -67,6 +67,13 @@ class StatementAmountsTest {
     }
 
     @Test
+    fun malformedGroupingAndConflictingMarkersAreRejected() {
+        for (cell in listOf("1,2,3", "1,,234", "1,23.45", "1.23,45", "1.2.345,50", "1_2", "Dr 100 Cr", "--10", "+-10", "₹₹10", "-".repeat(20000))) {
+            assertNull(minor(cell), cell.take(24))
+        }
+    }
+
+    @Test
     fun `what is not an amount is not one`() {
         assertNull(minor(""))
         assertNull(minor("   "))

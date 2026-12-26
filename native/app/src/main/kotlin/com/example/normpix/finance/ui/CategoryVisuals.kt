@@ -49,7 +49,6 @@ import com.example.normpix.ui.components.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -180,22 +179,37 @@ class PaletteColors(
     val accent: Color,
     val container: Color,
     val onContainer: Color,
-)
+) {
+    /** Prebuilt avatar disc gradient so scrolling rows never allocate a new List and LinearGradient per item. */
+    internal val discFill: Brush = Brush.linearGradient(listOf(container, lerp(container, accent, AVATAR_DEPTH)))
+}
+
+/**
+ * Memoized category palettes keyed by (theme primary ARGB, dark flag). Sharing the computed Material tonal palettes
+ * across compositions avoids running 8 full `dynamicColorScheme` HCT builds on the main thread every time a new row
+ * scrolls into a LazyColumn.
+ */
+private val paletteCache = java.util.concurrent.ConcurrentHashMap<Long, List<PaletteColors>>()
+private const val MAX_PALETTE_CACHE = 16
 
 /** The category palette resolved for the ambient theme. */
 @Composable
 fun categoryPalette(): List<PaletteColors> {
     val scheme = MaterialTheme.colorScheme
     val dark = scheme.isDark
-    return remember(scheme.primary, dark) {
-        paletteSeeds.map { seed ->
+    val primaryArgb = scheme.primary.toArgb()
+    val key = (primaryArgb.toLong() shl 1) or (if (dark) 1L else 0L)
+    return paletteCache[key] ?: run {
+        if (paletteCache.size >= MAX_PALETTE_CACHE) paletteCache.clear()
+        val computed = paletteSeeds.map { seed ->
             val generated = dynamicColorScheme(
-                seedColor = Color(Blend.harmonize(seed.toArgb(), scheme.primary.toArgb())),
+                seedColor = Color(Blend.harmonize(seed.toArgb(), primaryArgb)),
                 isDark = dark,
                 style = PaletteStyle.TonalSpot,
             )
             PaletteColors(generated.primary, generated.primaryContainer, generated.onPrimaryContainer)
         }
+        paletteCache.putIfAbsent(key, computed) ?: computed
     }
 }
 
@@ -277,16 +291,11 @@ internal fun AvatarDisc(colors: PaletteColors?, modifier: Modifier, size: Dp, co
     }
     val scheme = MaterialTheme.colorScheme
     val shape = choice.outline
-    val fill = if (colors == null) {
-        Brush.linearGradient(listOf(scheme.surfaceContainerHighest, scheme.surfaceContainerHighest))
-    } else {
-        Brush.linearGradient(listOf(colors.container, lerp(colors.container, colors.accent, AVATAR_DEPTH)))
-    }
     Box(
         modifier
             .size(size)
             .clip(shape)
-            .background(fill)
+            .then(if (colors == null) Modifier.background(scheme.surfaceContainerHighest) else Modifier.background(colors.discFill))
             .then(if (colors == null) Modifier else Modifier.border(1.dp, colors.accent.copy(alpha = AVATAR_RING), shape)),
         contentAlignment = Alignment.Center,
     ) { content() }

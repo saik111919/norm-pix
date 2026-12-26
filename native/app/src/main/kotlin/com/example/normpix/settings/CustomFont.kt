@@ -266,7 +266,12 @@ object CustomFont {
                     val input = raw.buffered()
                     input.mark(ZIP.size)
                     val head = ByteArray(ZIP.size)
-                    val read = input.read(head)
+                    var read = 0
+                    while (read < head.size) {
+                        val n = input.read(head, read, head.size - read)
+                        if (n < 0) break
+                        read += n
+                    }
                     input.reset()
                     val folder = file(context).parentFile
                     if (read == ZIP.size && hasZipHeader(head) && folder != null) {

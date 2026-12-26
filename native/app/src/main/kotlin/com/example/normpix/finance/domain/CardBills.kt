@@ -13,6 +13,9 @@ private val cardWords = Regex("""(?i)\bcredit\s*card\b|\bcc\b|\bcard\b""")
 /** Words that say, without naming the card, that the payment was a card's bill: "credit card bill", "card payment". */
 private val billWords = Regex("""(?i)\bcredit\s*card\b|\bcard\s+(?:bill|payment|dues?)\b|\bcc\s+(?:bill|payment)\b""")
 
+/** Words that say a payment is an EMI / instalment rather than settling a card's monthly statement bill. */
+private val emiWords = Regex("""(?i)\bemi\b|\binstall?ments?\b""")
+
 /**
  * Which of [accounts]' credit cards a payment described by [text] (its payee, note, category - whatever names where it went)
  * is the bill of, or null when it doesn't say so clearly enough to pick one. A card that is [paidFrom] is never the answer:
@@ -29,6 +32,7 @@ fun cardBillTarget(
     bankKeyIn: (String) -> String?,
 ): Account? {
     if (text.isBlank()) return null
+    if (emiWords.containsMatchIn(text)) return null
     val cards = accounts.filter { it.kind == AccountKind.Card && !it.archived && it.id != null && it.id != paidFrom }
     // Only a payment that speaks of a card: a card named after a shop ("Amazon Pay") must not catch a purchase there.
     if (cards.isEmpty() || !cardWords.containsMatchIn(text)) return null

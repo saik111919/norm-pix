@@ -26,6 +26,7 @@ import com.example.normpix.settings.LaunchAnimation
 import com.example.normpix.updates.SystemUpdateNotifier
 import com.example.normpix.wallet.BiometricAuthenticator
 import com.example.normpix.wallet.expiry.CardExpiryNotifications
+import com.example.normpix.wallet.passes.EXTRA_OPEN_PASS_ID
 import com.example.normpix.widgets.QuickAddShortcuts
 import com.example.normpix.widgets.WidgetIntents
 import java.time.Duration
@@ -70,8 +71,8 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Add expense, Add income and Transfer on the app's icon (press and hold); each opens that sheet over the app in front
-        // (QuickAddActivity), once unlocked. Published when this opens, so the first opening after an update moves them there.
-        if (savedInstanceState == null) QuickAddShortcuts.publish(applicationContext)
+        // (QuickAddActivity), once unlocked. Published off the main thread so ShortcutManager IPC never slows cold start.
+        if (savedInstanceState == null) launchScope.launch(Dispatchers.IO) { QuickAddShortcuts.publish(applicationContext) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             splashScreen.setOnExitAnimationListener { view -> onLaunchScreen(view, coldStart = savedInstanceState == null) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) keepLaunchScreenThemeInStep()
@@ -178,6 +179,11 @@ class MainActivity : FragmentActivity() {
             container.walletRequests.value = true
             intent.removeExtra(CardExpiryNotifications.EXTRA_OPEN_WALLET)
         }
+        val passId = intent?.getStringExtra(EXTRA_OPEN_PASS_ID)
+        if (!passId.isNullOrBlank()) {
+            container.passRequests.value = passId
+            intent.removeExtra(EXTRA_OPEN_PASS_ID)
+        }
         if (intent?.getBooleanExtra(SystemUpdateNotifier.EXTRA_OPEN_UPDATE, false) == true) {
             container.updateRequests.value = true
             intent.removeExtra(SystemUpdateNotifier.EXTRA_OPEN_UPDATE)
@@ -195,8 +201,8 @@ class MainActivity : FragmentActivity() {
         // NormPix is in front: the reminder is its own alert screen's now, so a floating card still up over it (the notification's
         // "Open", say, brought us here) would only say the same thing twice.
         ReminderOverlay.dismiss()
-        // Back in front: expiry reminders are re-checked against today's date (a day may have passed, or the clock changed).
-        container.expiry.rearmAll()
+        // Back in front: expiry reminders are re-checked against today's date off the main thread so resume stays instant.
+        launchScope.launch(Dispatchers.Default) { container.expiry.rearmAll() }
         container.lock.onAppResumed(container.preferences.state.value)
     }
 

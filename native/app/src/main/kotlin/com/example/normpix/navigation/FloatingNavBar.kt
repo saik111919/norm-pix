@@ -59,7 +59,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -95,7 +94,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.normpix.settings.AppPrefsState
 import com.example.normpix.settings.DockSelectionStyle
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.notifications.LocalNotifications
 import com.example.normpix.ui.components.FrostedBackdrop
 import com.example.normpix.ui.components.LocalFrostedBackdrop
@@ -593,7 +594,7 @@ fun FloatingNavBar(
 /** The user's choice of how the dock's pill moves (Settings > Appearance > Transitions); the glide where there are no preferences (a preview, a test). */
 @Composable
 private fun rememberDockSelectionStyle(): DockSelectionStyle =
-    LocalAppPreferences.current?.state?.collectAsState()?.value?.dockSelection ?: DockSelectionStyle.Glide
+    LocalAppPreferences.current?.collectPreference(AppPrefsState::dockSelection)?.value ?: DockSelectionStyle.Glide
 
 /**
  * Pill carrying a sub-page's own actions beside the floating back pill.

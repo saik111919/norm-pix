@@ -3,20 +3,30 @@ package com.example.normpix.finance.share
 import com.example.normpix.banks.BankCatalog
 import com.example.normpix.finance.data.FinanceRepository
 import com.example.normpix.finance.domain.Account
+import com.example.normpix.finance.domain.Category
 import com.example.normpix.finance.domain.FinanceTransaction
 import com.example.normpix.finance.domain.MoneyFormatter
 import com.example.normpix.finance.domain.NUMBER_ENDING_LENGTH
 import com.example.normpix.finance.domain.TransactionType
 import com.example.normpix.finance.domain.cardBillTarget
-import com.example.normpix.finance.ui.FinanceState
-import com.example.normpix.finance.ui.label
-import com.example.normpix.finance.ui.shortDate
-import com.example.normpix.finance.ui.timeLabel
+import com.example.normpix.finance.domain.label
+import com.example.normpix.finance.domain.shortDate
+import com.example.normpix.finance.domain.timeLabel
 import com.example.normpix.wallet.CardKind
 import com.example.normpix.wallet.StoredCard
 import java.io.File
 import java.time.LocalDateTime
 import kotlinx.coroutines.CancellationException
+
+/**
+ * Pure ledger context required by [SharedTransactionImport.prefill], decoupling `finance/share` from `finance/ui.FinanceState`.
+ */
+data class ImportContext(
+    val activeAccounts: List<Account>,
+    val categories: List<Category>,
+    val catalog: BankCatalog,
+    val money: MoneyFormatter,
+)
 
 /**
  * Where a draft's category came from: the user's own last entry for the payee, the app's table of merchants, or - for a
@@ -82,6 +92,12 @@ data class SharedTransactionPrefill(
     val picture: File? = null,
     /** The payment app whose receipt it was read as, by that app's own reader (see [PaymentAppReceipts]). */
     val app: String? = null,
+    /** Total bill before redeemed cashback/rewards, when known: helps match a recurring entry that recorded the full amount. */
+    val grossAmount: Long? = null,
+    /** An already-recorded transaction this share matches (duplicate or nearby recurring entry), if any. */
+    val existingMatch: FinanceTransaction? = null,
+    /** True when [existingMatch] came from the recurring-payment match window rather than strict duplicate detection. */
+    val existingMatchIsRecurring: Boolean = false,
 ) {
     companion object {
         /** For a share nothing could be read from, which the user chose to enter by hand. */
@@ -107,20 +123,22 @@ object SharedTransactionImport {
     suspend fun prefill(
         draft: ParsedTransactionDraft,
         text: String,
-        state: FinanceState,
+        context: ImportContext,
         repository: FinanceRepository,
         now: LocalDateTime,
         /** The Wallet's cards, whose numbers say which account a receipt's partly hidden number is (see [Account.cardId]). */
         cards: List<StoredCard> = emptyList(),
     ): SharedTransactionPrefill {
         val occurredAt = draft.date?.let { LocalDateTime.of(it, draft.time ?: now.toLocalTime().withSecond(0).withNano(0)) }
+        // Child EMI sub-loans are hidden accounts: exclude them so a single real account + sub-loan never looks like 2 accounts.
+        val visibleAccounts = context.activeAccounts.filter { !it.isSubLoan }
         // An app's receipt says which part is the user's account; the rest of it is the other side's, and the app's bank.
         val ownSide = draft.accountText ?: text
-        val match = findAccount(ownSide, draft.counterparty, draft.instrument, state.activeAccounts, state.catalog, draft.maskedNumbers, cards)
+        val match = findAccount(ownSide, draft.counterparty, draft.instrument, visibleAccounts, context.catalog, draft.maskedNumbers, cards)
         val payee = draft.counterparty
         // Money paid to one of the user's own credit cards is that card's bill: a transfer onto it, not spending.
         val billCard = if (draft.type == TransactionType.Expense && payee != null) {
-            cardBillTarget(payee, state.activeAccounts, paidFrom = null) { state.catalog.resolve(it)?.key }
+            cardBillTarget(payee, visibleAccounts, paidFrom = null) { context.catalog.resolve(it)?.key }
         } else {
             null
         }
@@ -128,8 +146,8 @@ object SharedTransactionImport {
         val own = match.account?.takeIf { it.id != billCard?.id }
         // Money moved to (or from) another of the user's own accounts: a transfer between the two. It takes two accounts to
         // record one; with fewer, it stays as read, and the form says why.
-        val found = if (billCard == null) SelfTransfers.find(draft, own, state.activeAccounts, state.catalog, cards) else null
-        val self = found?.takeIf { state.activeAccounts.size >= MIN_TRANSFER_ACCOUNTS }
+        val found = if (billCard == null) SelfTransfers.find(draft, own, visibleAccounts, context.catalog, cards) else null
+        val self = found?.takeIf { visibleAccounts.size >= MIN_TRANSFER_ACCOUNTS }
         val transfer = billCard != null || self != null
         val account = if (self != null) self.from else own
         val toAccount = billCard ?: self?.to
@@ -140,9 +158,9 @@ object SharedTransactionImport {
         } else {
             null
         }
-        val fromMerchant = if (!transfer && fromHistory == null) MerchantCategories.categoryFor(payee, draft.type, state.categories) else null
+        val fromMerchant = if (!transfer && fromHistory == null) MerchantCategories.categoryFor(payee, draft.type, context.categories) else null
         val fromMessage = if (!transfer && fromHistory == null && fromMerchant == null) {
-            MerchantCategories.categoryForMessage(draft.message, draft.type, state.categories)
+            MerchantCategories.categoryForMessage(draft.message, draft.type, context.categories)
         } else {
             null
         }
@@ -153,18 +171,30 @@ object SharedTransactionImport {
             fromMessage != null -> CategoryOrigin.Message
             else -> null
         }
-        val duplicate = quietly {
-            repository.possibleDuplicates(
-                type, draft.amount, occurredAt ?: now, if (transfer) null else payee, draft.reference, limit = 1,
+        val grossAmount = draft.amount?.let { amt -> draft.rewardUsage?.monetary?.takeIf { it > 0 }?.let { amt + it } }
+        val existingFound = quietly {
+            ExistingEntryMatch.findMatch(
+                repository = repository,
+                type = type,
+                amount = draft.amount,
+                grossAmount = grossAmount,
+                occurredAt = occurredAt ?: now,
+                payee = if (transfer) null else payee,
+                reference = draft.reference,
+                categoryId = categoryId,
+                toAccountId = toAccount?.id,
                 timeKnown = draft.date != null && draft.time != null,
-            ).firstOrNull()
+                allowRecurringWindow = !draft.dateUnreadable,
+            )
         }
+        val duplicate = existingFound?.transaction
+        val duplicateIsRecurring = existingFound?.fromRecurringWindow == true
         // With one account there is nothing to choose between. A transfer's side that couldn't be told is always chosen by the
         // user: either account could be the default one.
         val needsChoice = if (self != null) {
             account == null
         } else {
-            account == null && draft.maskedNumbers.isNotEmpty() && state.activeAccounts.size > 1
+            account == null && draft.maskedNumbers.isNotEmpty() && visibleAccounts.size > 1
         }
         val sides = self?.let { selfTransferSides(draft, it, match) }
         val transferNotice = when {
@@ -173,8 +203,8 @@ object SharedTransactionImport {
             else -> null
         }
         val notices = notices(
-            draft, state.money, now, account, categoryOrigin, duplicate = duplicate, accountByNumber = match.byNumber, accountsFit = match.fitting,
-            accountCard = match.card, selfTransfer = self != null,
+            draft, context.money, now, account, categoryOrigin, duplicate = duplicate, accountByNumber = match.byNumber, accountsFit = match.fitting,
+            accountCard = match.card, selfTransfer = self != null, duplicateIsRecurring = duplicateIsRecurring,
         ) + listOfNotNull(transferNotice, sides?.first, sides?.second, found?.takeIf { self == null }?.let { ShareNotice(oneAccountNotice(it)) })
         return SharedTransactionPrefill(
             type = type,
@@ -201,6 +231,9 @@ object SharedTransactionImport {
             notices = notices.sortedByDescending { it.attention },
             reference = draft.reference,
             app = draft.app,
+            grossAmount = grossAmount,
+            existingMatch = duplicate,
+            existingMatchIsRecurring = duplicateIsRecurring,
         )
     }
 
@@ -356,9 +389,17 @@ object SharedTransactionImport {
         accountCard: StoredCard? = null,
         /** It was read as a transfer between the user's accounts: which way it went is known, and its two accounts are said apart. */
         selfTransfer: Boolean = false,
+        /** [duplicate] was matched as a nearby auto-recorded recurring payment rather than an exact duplicate. */
+        duplicateIsRecurring: Boolean = false,
     ): List<ShareNotice> {
         val attention = buildList {
-            duplicate?.let { add("You may have recorded this already: ${describe(it, money, now)}.") }
+            duplicate?.let {
+                if (duplicateIsRecurring) {
+                    add("This looks like your recurring entry: ${describe(it, money, now)}.")
+                } else {
+                    add("You may have recorded this already: ${describe(it, money, now)}.")
+                }
+            }
             when (draft.status) {
                 SharedStatus.Failed -> add("The message says this payment failed. A failed payment usually moves no money.")
                 SharedStatus.Requested -> add("This is a payment request: nothing has been paid yet.")
@@ -371,6 +412,7 @@ object SharedTransactionImport {
                     add("The amount is in ${draft.foreignCurrency}. NormPix doesn't convert it, so enter it in ${money.currency.code}.")
                 draft.ambiguousAmounts.size > 1 ->
                     add("The message mentions ${draft.ambiguousAmounts.joinToString(" and ") { money.format(it) }}. Enter the one that moved.")
+                draft.rewardUsage != null -> add("No clear bank debit. Save only if money left your account, and enter that amount.")
                 else -> add("No amount found in the message. Enter it.")
             }
             if (draft.type == null && !selfTransfer) add("Couldn't tell whether money went out or came in. Choose Expense or Income.")
@@ -382,6 +424,7 @@ object SharedTransactionImport {
         }
         val info = buildList {
             draft.app?.let { add("Read as a $it receipt.") }
+            draft.rewardUsage?.let { add(it.describe(money) + ". Check the amount charged to your account.") }
             when (draft.kind) {
                 SharedKind.Refund -> add("A refund is money coming back, so it's recorded as income.")
                 SharedKind.Reversal -> add("A reversal returns money from a payment that didn't go through. Save it only if you recorded that payment.")

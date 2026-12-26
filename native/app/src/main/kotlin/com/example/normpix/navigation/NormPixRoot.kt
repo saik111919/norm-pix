@@ -11,12 +11,20 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.example.normpix.reminders.ReminderAlertScreen
+import com.example.normpix.settings.AccentColor
 import com.example.normpix.settings.AppPreferences
+import com.example.normpix.settings.CategoryIconShape
+import com.example.normpix.settings.ColorSource
+import com.example.normpix.settings.FontShape
+import com.example.normpix.settings.IconStyle
+import com.example.normpix.settings.InterfaceFont
 import com.example.normpix.settings.LaunchAnimation
+import com.example.normpix.settings.ThemeMode
+import com.example.normpix.settings.WallpaperPalette
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.settings.ui.SettingsDetail
 import com.example.normpix.settings.ui.SettingsRoute
 import com.example.normpix.ui.components.LockGate
@@ -72,6 +80,7 @@ import com.example.normpix.finance.ui.AccountHistoryPage
 import com.example.normpix.finance.ui.BudgetHistoryPage
 import com.example.normpix.finance.ui.CategoryHistoryPage
 import com.example.normpix.finance.ui.FinanceStatus
+import com.example.normpix.finance.ui.collectState
 import com.example.normpix.finance.ui.BillsCalendarPage
 import com.example.normpix.finance.ui.ForecastPage
 import com.example.normpix.finance.ui.TagHistoryPage
@@ -85,7 +94,7 @@ import com.example.normpix.reminders.rememberReminderFlows
 import com.example.normpix.finance.ui.PeoplePage
 import com.example.normpix.finance.ui.PersonDetailPage
 import com.example.normpix.finance.ui.RepeatingCostsPage
-import com.example.normpix.finance.ui.rememberFinanceState
+import com.example.normpix.finance.ui.FinanceState
 import com.example.normpix.updates.ui.OfferAppUpdates
 import com.example.normpix.settings.PageAnimationType
 import com.example.normpix.settings.ui.BanksAndCategoriesPage
@@ -180,10 +189,11 @@ object Routes {
  * Which top-level tab is showing, which view of Plans & Transactions, and
  * which Plans section; survives process death.
  */
-class ShellState(index: Int = 0, section: Int = 0, plansTab: Int = 0) {
+class ShellState(index: Int = 0, section: Int = 0, plansTab: Int = 0, walletTab: Int = 0) {
     var selected by mutableIntStateOf(index)
     var planSection by mutableIntStateOf(section)
     var plansTab by mutableIntStateOf(plansTab)
+    var walletTab by mutableIntStateOf(walletTab)
 
     /** Whether the transaction history shows everything (true) or one month at a time. Kept here so Home's "See all" can set it. */
     var transactionsAllTime by mutableStateOf(false)
@@ -201,9 +211,14 @@ class ShellState(index: Int = 0, section: Int = 0, plansTab: Int = 0) {
     val section: PlanSection get() = PlanSection.entries.getOrElse(planSection) { PlanSection.Budgets }
     val tab: PlansAndTransactionsTab
         get() = PlansAndTransactionsTab.entries.getOrElse(plansTab) { PlansAndTransactionsTab.Transactions }
+    val currentWalletTab: WalletTab
+        get() = WalletTab.entries.getOrElse(walletTab) { WalletTab.Money }
 
     val canStepBackInPlans: Boolean
         get() = destination == AppDestination.PlansAndTransactions && tab == PlansAndTransactionsTab.Plans
+
+    val canStepBackInWallet: Boolean
+        get() = destination == AppDestination.Wallet && currentWalletTab == WalletTab.PassesAndIds
 
     /** The step back takes inside Plans - a section up to Budgets, or Plans to the transaction history - or null where it leaves the tab. */
     val planStep: PlanStep?
@@ -224,10 +239,16 @@ class ShellState(index: Int = 0, section: Int = 0, plansTab: Int = 0) {
         }
     }
 
+    fun stepBackInWallet(): Boolean {
+        if (!canStepBackInWallet) return false
+        walletTab = WalletTab.Money.ordinal
+        return true
+    }
+
     companion object {
         val Saver = listSaver<ShellState, Int>(
-            save = { listOf(it.selected, it.planSection, it.plansTab) },
-            restore = { ShellState(it[0], it[1], it.getOrElse(2) { 0 }) },
+            save = { listOf(it.selected, it.planSection, it.plansTab, it.walletTab) },
+            restore = { ShellState(it[0], it[1], it.getOrElse(2) { 0 }, it.getOrElse(3) { 0 }) },
         )
     }
 }
@@ -240,6 +261,32 @@ fun rememberShellState(): ShellState = rememberSaveable(saver = ShellState.Saver
  * first ([LaunchSplash]); nothing pops up over it - an update offered, a shared draft, a reminder's alert, the lock's
  * prompt - until it has gone.
  */
+/** Narrow slice of preferences that affects [NormPixRoot]; unrelated preference writes (e.g. notifications_seen) skip root recomposition. */
+private data class RootPrefs(
+    val mode: ThemeMode,
+    val colorSource: ColorSource,
+    val accent: AccentColor,
+    val interfaceFont: InterfaceFont,
+    val fontShape: FontShape,
+    val customFontRevision: Int,
+    val wallpaperPalette: WallpaperPalette,
+    val dummyDataEnabled: Boolean,
+    val launchAnimation: LaunchAnimation,
+    val pageAnimation: PageAnimationType,
+    val onboardingDone: Boolean,
+)
+
+/** Narrow slice of preferences that affects [ProvideAppEnvironment]. */
+private data class EnvPrefs(
+    val sheetBlurEnabled: Boolean,
+    val pageAnimation: PageAnimationType,
+    val categoryIconStyle: CategoryIconStyle,
+    val settingsIcons3d: Boolean,
+    val categoryIconShape: CategoryIconShape,
+    val iconStyle: IconStyle,
+    val railCollapsed: Boolean,
+)
+
 @Composable
 fun NormPixRoot(
     container: AppContainer,
@@ -251,7 +298,21 @@ fun NormPixRoot(
     launchScreen: LaunchScreen = LaunchScreen.None,
     onDarkChanged: (Boolean) -> Unit = {},
 ) {
-    val prefs by container.preferences.state.collectAsStateWithLifecycle()
+    val prefs by container.preferences.collectPreference { p ->
+        RootPrefs(
+            mode = p.mode,
+            colorSource = p.colorSource,
+            accent = p.accent,
+            interfaceFont = p.interfaceFont,
+            fontShape = p.fontShape,
+            customFontRevision = p.customFontRevision,
+            wallpaperPalette = p.wallpaperPalette,
+            dummyDataEnabled = p.dummyDataEnabled,
+            launchAnimation = p.launchAnimation,
+            pageAnimation = p.pageAnimation,
+            onboardingDone = p.onboardingDone,
+        )
+    }
     // Held above the data, so turning Dummy data on or off keeps you on the screen you were on.
     val nav = rememberNavController()
     val shell = rememberShellState()
@@ -272,10 +333,18 @@ fun NormPixRoot(
         if (heldScreen != null && (!splashing || prefs.launchAnimation != LaunchAnimation.Cookie)) heldScreen.release()
     }
     val splashLeaving = remember { Animatable(0f) }
-    val finance by data.finance.state.collectAsStateWithLifecycle()
     // The user's own font file (Settings > Appearance > Interface font), made ready off the main thread; null for any other font.
     val customFont = rememberCustomFontFiles(prefs.interfaceFont, prefs.customFontRevision)
-    NormPixTheme(Appearance(prefs.mode, prefs.colorSource, prefs.accent, AppFont(prefs.interfaceFont, prefs.fontShape, customFont?.file, customFont?.faces.orEmpty()), prefs.wallpaperPalette)) {
+    val appearance = remember(prefs.mode, prefs.colorSource, prefs.accent, prefs.interfaceFont, prefs.fontShape, customFont, prefs.wallpaperPalette) {
+        Appearance(
+            prefs.mode,
+            prefs.colorSource,
+            prefs.accent,
+            AppFont(prefs.interfaceFont, prefs.fontShape, customFont?.file, customFont?.faces.orEmpty()),
+            prefs.wallpaperPalette,
+        )
+    }
+    NormPixTheme(appearance) {
         val dark = MaterialTheme.colorScheme.isDark
         LaunchedEffect(dark) { onDarkChanged(dark) }
         Box(Modifier.fillMaxSize()) {
@@ -316,15 +385,17 @@ fun NormPixRoot(
                 }
             }
             if (splashing) {
+                // Only observe loading readiness while the splash is up so ledger mutations never recompose NormPixRoot.
+                val ready by data.finance.collectState { it.status != FinanceStatus.Loading }
                 when (prefs.launchAnimation) {
                     LaunchAnimation.Cookie -> CookieSplash(
-                        ready = finance.status != FinanceStatus.Loading,
+                        ready = ready,
                         onFinished = { splashing = false },
                         onWritten = { splashWritten = true },
                         launchScreen = launchScreen,
                     )
                     LaunchAnimation.Name -> LaunchSplash(
-                        ready = finance.status != FinanceStatus.Loading,
+                        ready = ready,
                         leaving = splashLeaving,
                         onFinished = { splashing = false },
                         onWritten = { splashWritten = true },
@@ -415,7 +486,17 @@ fun ProvideAppEnvironment(container: AppContainer, content: @Composable () -> Un
     // The page under an open sheet or dialog is blurred here, by the app, so it can move in step with the sheet: each
     // sheet reports how much of it is on screen every frame (AppOverlays.backdropBlur) and the blur is that share of
     // the full radius. Only where the system blurs at all - Android 12+, and not switched off by battery saver.
-    val prefs by container.preferences.state.collectAsState()
+    val prefs by container.preferences.collectPreference { p ->
+        EnvPrefs(
+            sheetBlurEnabled = p.sheetBlurEnabled,
+            pageAnimation = p.pageAnimation,
+            categoryIconStyle = p.categoryIconStyle,
+            settingsIcons3d = p.settingsIcons3d,
+            categoryIconShape = p.categoryIconShape,
+            iconStyle = p.iconStyle,
+            railCollapsed = p.railCollapsed,
+        )
+    }
     val blurOn = prefs.sheetBlurEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && rememberWindowBlurAvailable()
     val pageBlur = rememberEasedBlur { if (blurOn) overlays.backdropBlur else 0f }
     val systemReducedMotion = rememberSystemReducedMotion()
@@ -467,7 +548,8 @@ private fun AppContent(
     holdBack: Boolean = false,
 ) {
     val finance = container.finance
-    val state = rememberFinanceState()
+    // Only observe Ready/Loading/Failed here so every transaction edit doesn't recompose the entire NavHost.
+    val status by finance.collectState(FinanceState::status)
     val scope = rememberCoroutineScope()
     LaunchedEffect(finance) { finance.load() }
     // Catch recurring payments up whenever the app comes back to the foreground.
@@ -482,7 +564,7 @@ private fun AppContent(
         return
     }
 
-    when (state.status) {
+    when (status) {
         FinanceStatus.Loading -> AppLoadingState(Modifier.fillMaxSize(), label = "Opening NormPix")
         FinanceStatus.Failed -> AppErrorState(
             title = "Couldn't open your data",
@@ -553,7 +635,14 @@ private fun AppNavigation(
     LaunchedEffect(walletRequested, held) {
         if (!walletRequested || held) return@LaunchedEffect // shown once the app is unlocked
         container.walletRequests.value = false
-        navigator.go(AppDestination.Wallet)
+        navigator.openWallet()
+    }
+
+    // A tapped pinned pass shortcut: switch to Wallet > Passes & IDs, where WalletScreen opens the pass once unlocked.
+    val passRequested by container.passRequests.collectAsStateWithLifecycle()
+    LaunchedEffect(passRequested, held) {
+        if (passRequested == null || held) return@LaunchedEffect // shown once the app is unlocked
+        navigator.openWalletPasses()
     }
 
     CompositionLocalProvider(
@@ -876,6 +965,16 @@ class NavControllerNavigator(private val nav: NavHostController, private val she
         shell.plansTab = PlansAndTransactionsTab.Plans.ordinal
         if (section != null) shell.planSection = section.ordinal
         go(AppDestination.PlansAndTransactions)
+    }
+
+    override fun openWallet() {
+        shell.walletTab = WalletTab.Money.ordinal
+        go(AppDestination.Wallet)
+    }
+
+    override fun openWalletPasses() {
+        shell.walletTab = WalletTab.PassesAndIds.ordinal
+        go(AppDestination.Wallet)
     }
 }
 

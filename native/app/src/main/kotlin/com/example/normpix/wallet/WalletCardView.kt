@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -192,6 +193,10 @@ fun WalletCardView(
     // lifted-with-a-ring step), with no ripple, and keyboard focus is a ring along its own edge - as on the stacks and the accounts.
     val press = remember { MutableInteractionSource() }
 
+    val lightFlatFace = cardDesign != CardDesign.Classic && MaterialTheme.colorScheme.surface.luminance() > 0.5f
+    val sheenColor = if (lightFlatFace) MaterialTheme.colorScheme.onSurface else Color.White
+    val sheenAlpha = if (lightFlatFace) 0.08f else 0.16f
+
     val flipCard: @Composable () -> Unit = {
         CompositionLocalProvider(LocalDensity provides fixedDensity) {
             val angle = flip.value * 180f
@@ -225,7 +230,7 @@ fun WalletCardView(
                         rotationX = tilt?.let { -it.pitch } ?: 0f
                         rotationY = angle + (tilt?.roll ?: 0f)
                     }
-                    .then(if (tilt != null) Modifier.drawWithContent { drawContent(); drawSheen(tilt) } else Modifier),
+                    .then(if (tilt != null) Modifier.drawWithContent { drawContent(); drawSheen(tilt, sheenColor, sheenAlpha) } else Modifier),
             ) {
                 if (angle > 90f) {
                     Box(Modifier.fillMaxSize().graphicsLayer { rotationY = 180f }) {
@@ -364,7 +369,7 @@ private fun androidx.compose.foundation.layout.RowScope.CardRevealAction(
 }
 
 /** A soft highlight that slides across the card as it leans, like light moving over a glossy surface. */
-internal fun DrawScope.drawSheen(tilt: CardTiltState) {
+internal fun DrawScope.drawSheen(tilt: CardTiltState, tint: Color = Color.White, alpha: Float = 0.16f) {
     val x = (tilt.roll / MAX_CARD_TILT_DEGREES).coerceIn(-1f, 1f)
     val y = (tilt.pitch / MAX_CARD_TILT_DEGREES).coerceIn(-1f, 1f)
     if (x == 0f && y == 0f) return
@@ -372,7 +377,7 @@ internal fun DrawScope.drawSheen(tilt: CardTiltState) {
     drawOutline(
         AppRadius.rLg.createOutline(size, layoutDirection, this),
         Brush.radialGradient(
-            0f to Color.White.copy(alpha = 0.16f),
+            0f to tint.copy(alpha = alpha),
             1f to Color.Transparent,
             center = Offset(size.width * (0.5f + 0.45f * x), size.height * (0.5f + 0.45f * y)),
             radius = size.width * 0.7f,

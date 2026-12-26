@@ -47,6 +47,9 @@ class MerchantCategoriesTest {
         assertEquals(groceries.id, of("Swiggy Instamart"))
         assertEquals(groceries.id, of("SWIGGYINSTAMART"))
         assertEquals(dth.id, of("Airtel DTH"))
+        val broadband = category("Broadband", bills)
+        assertEquals(broadband.id, of("BSNL Broadband/Landline", categories = all + broadband))
+        assertEquals(recharge.id, of("BSNL"))
         assertEquals(footwear.id, of("Metro Shoes"))
         assertEquals(metro.id, of("Bangalore Metro BMRCL"))
     }

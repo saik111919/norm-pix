@@ -286,7 +286,7 @@ fun ReminderAttachSheet(
                 AttachTab.Transaction -> transactionRows(query, current, ::pick) { selected, content -> TonalRow(selected, content) }
                 AttachTab.Recurring -> recurringRows(current, ::pick) { selected, content -> TonalRow(selected, content) }
                 AttachTab.Account -> {
-                    val accounts = finance.accounts.filter { !it.archived || ReminderLink.account(it.id ?: -1) == current }
+                    val accounts = finance.visibleAccounts.filter { !it.archived || ReminderLink.account(it.id ?: -1) == current }
                     if (accounts.isEmpty()) {
                         item { EmptyNote("No accounts yet. Add one in Wallet.") }
                     }

@@ -209,33 +209,30 @@ internal fun BackupLockSheet(what: String, onDone: (LockChoice?) -> Unit) {
         )
         Spacer(Modifier.height(AppSpacing.lg))
         if (locking) {
-            OutlinedTextField(
+            TonalPasswordField(
                 value = password,
                 onValueChange = {
                     password = it
                     problem = null
                 },
-                modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
-                label = { Text("Password") },
-                singleLine = true,
-                visualTransformation = transformation,
-                trailingIcon = { PasswordEye(visible) { visible = !visible } },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Next),
+                label = "Password",
+                visible = visible,
+                onToggleVisible = { visible = !visible },
+                imeAction = ImeAction.Next,
                 // The field the problem is in is the one marked: the first for a missing or short password, the second for a mismatch.
                 isError = problem != null && problem != MISMATCH,
             )
             Spacer(Modifier.height(AppSpacing.md))
-            OutlinedTextField(
+            TonalPasswordField(
                 value = again,
                 onValueChange = {
                     again = it
                     problem = null
                 },
-                modifier = Modifier.fillMaxWidth().semantics { contentDataType = ContentDataType.None },
-                label = { Text("Password again") },
-                singleLine = true,
-                visualTransformation = transformation,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                label = "Password again",
+                visible = visible,
+                onToggleVisible = { visible = !visible },
+                imeAction = ImeAction.Done,
                 isError = problem == MISMATCH,
             )
             Spacer(Modifier.height(AppSpacing.md))
@@ -278,18 +275,17 @@ internal fun BackupPasswordSheet(error: String?, onDone: (String?) -> Unit) {
         onSave = ::submit,
         errorText = problem,
     ) {
-        OutlinedTextField(
+        TonalPasswordField(
             value = password,
             onValueChange = {
                 password = it
                 problem = null
             },
-            modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDataType = ContentDataType.None },
-            label = { Text("Password") },
-            singleLine = true,
-            visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = { PasswordEye(visible) { visible = !visible } },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            modifier = Modifier.focusRequester(focus),
+            label = "Password",
+            visible = visible,
+            onToggleVisible = { visible = !visible },
+            imeAction = ImeAction.Done,
             isError = problem != null,
         )
     }

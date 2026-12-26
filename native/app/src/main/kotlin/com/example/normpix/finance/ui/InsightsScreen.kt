@@ -1,8 +1,6 @@
 package com.example.normpix.finance.ui
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -11,8 +9,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
 import androidx.compose.material.icons.automirrored.rounded.TrendingFlat
 import androidx.compose.material.icons.outlined.EventBusy
+import androidx.compose.material.icons.outlined.EventRepeat
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Insights
 import androidx.compose.material.icons.rounded.Add
@@ -27,13 +27,13 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.normpix.finance.data.FinanceRepository
 import com.example.normpix.finance.domain.CategoryChange
@@ -54,11 +55,10 @@ import com.example.normpix.finance.domain.MonthKey
 import com.example.normpix.finance.domain.MonthTotals
 import com.example.normpix.finance.domain.PeopleSpending
 import com.example.normpix.finance.domain.PeriodSummary
+import com.example.normpix.finance.domain.SpendingMode
 import com.example.normpix.finance.domain.TransactionType
 import com.example.normpix.finance.domain.categoryChanges
-import com.example.normpix.finance.domain.parentMap
 import com.example.normpix.finance.domain.percentLabel
-import com.example.normpix.finance.domain.rollUpToParents
 import com.example.normpix.finance.domain.comparisonRange
 import com.example.normpix.finance.domain.isInProgress
 import com.example.normpix.finance.domain.largestDecrease
@@ -70,7 +70,9 @@ import com.example.normpix.navigation.AmountsVisibilityButton
 import com.example.normpix.navigation.AppNavigator
 import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.navigation.LocalNavigator
+import com.example.normpix.settings.AppPrefsState
 import com.example.normpix.settings.InsightsCategoriesLayout
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.ui.components.AdaptiveColumns
 import com.example.normpix.ui.components.AppEmptyState
 import com.example.normpix.ui.components.AppErrorState
@@ -137,6 +139,7 @@ private sealed interface InsightsPeriod {
 /** Everything Insights shows for one period, read in one pass. */
 private class InsightsData(
     val period: InsightsPeriod,
+    val mode: SpendingMode,
     val summary: PeriodSummary,
     /** The comparable slice of the period before (see [InsightsPeriod.comparison]): the same days while [inProgress], else all of it. */
     val previous: PeriodSummary,
@@ -152,6 +155,8 @@ private class InsightsData(
     val hasAnyData: Boolean,
     /** What the period's spending came to on each person; nothing when no expense names one. */
     val people: PeopleSpending = PeopleSpending.Empty,
+    /** True when the ledger has any bulk-purchase EMIs (so Insights offers the Cash flow / Purchases view switch). */
+    val hasFinancedPurchases: Boolean = false,
 ) {
     /** The month shown, or null while days that were picked are. */
     val month: MonthKey? get() = (period as? InsightsPeriod.Month)?.month
@@ -176,28 +181,35 @@ private class InsightsData(
     }
 
     companion object {
-        suspend fun load(repo: FinanceRepository, period: InsightsPeriod): InsightsData {
+        suspend fun load(repo: FinanceRepository, period: InsightsPeriod, mode: SpendingMode): InsightsData {
             val today = LocalDate.now()
             // As of today: what is dated ahead in the period is upcoming, and counts on its own day (see settledCutoff).
             val asOf = today.plusDays(1).atStartOfDay()
             val range = period.range.settledBy(asOf)
             val compare = period.comparison(today)
-            // Spending is shown per top-level category: a sub-category's counts toward its parent (its own detail is a tap away).
-            val parents = repo.categories().parentMap()
+            val snap = repo.loadInsightsSnapshot(
+                range = range,
+                comparison = compare,
+                before = period.before,
+                trendMonth = (period as? InsightsPeriod.Month)?.month,
+                asOf = asOf,
+                mode = mode,
+            )
             return InsightsData(
-            period = period,
-            summary = repo.summary(range),
-            previous = repo.summary(compare),
-            previousExpenses = rollUpToParents(repo.categoryTotals(compare, TransactionType.Expense), parents),
-            inProgress = period.stillGoing(today),
-            expenses = rollUpToParents(repo.categoryTotals(range, TransactionType.Expense), parents),
-            income = rollUpToParents(repo.categoryTotals(range, TransactionType.Income), parents),
-            daily = repo.dailyTotals(range, TransactionType.Expense),
-            previousDaily = repo.dailyTotals(period.before, TransactionType.Expense),
-            // Spending by month is about months: it is left out while days that were picked are shown.
-            trend = if (period is InsightsPeriod.Month) repo.monthlyTotals(period.month.addMonths(-5), period.month, asOf = asOf) else emptyList(),
-            hasAnyData = repo.firstActiveMonth() != null,
-            people = repo.peopleSpending(range),
+                period = period,
+                mode = mode,
+                summary = snap.summary,
+                previous = snap.previous,
+                previousExpenses = snap.previousExpenses,
+                inProgress = period.stillGoing(today),
+                expenses = snap.expenses,
+                income = snap.income,
+                daily = snap.daily,
+                previousDaily = snap.previousDaily,
+                trend = snap.trend,
+                hasAnyData = snap.hasAnyData,
+                people = snap.people,
+                hasFinancedPurchases = snap.hasFinancedPurchases,
             )
         }
     }
@@ -216,9 +228,10 @@ fun InsightsScreen(listState: LazyListState = rememberLazyListState()) {
     // Days picked from the calendar, shown instead of the month until "By month"; the month is kept for coming back to.
     var picked by remember { mutableStateOf<DateRange?>(null) }
     var picking by remember { mutableStateOf(false) }
+    var spendingMode by remember { mutableStateOf(SpendingMode.CashFlow) }
     val chosen = picked
     val period: InsightsPeriod = if (chosen != null) InsightsPeriod.Days(chosen) else InsightsPeriod.Month(month)
-    val result by rememberFinanceQuery(period) { InsightsData.load(this, period) }
+    val result by rememberFinanceQuery(period to spendingMode) { InsightsData.load(this, period, spendingMode) }
 
     AppPage(
         title = "Insights",
@@ -229,9 +242,9 @@ fun InsightsScreen(listState: LazyListState = rememberLazyListState()) {
     ) {
         item(key = "month") {
             // Clear of the hero under it by the gap the hero keeps from what follows it on Home.
-            Row(
+            Column(
                 Modifier.fillMaxWidth().padding(AppSpacing.page).padding(bottom = AppSpacing.md),
-                horizontalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (chosen == null) {
                     MonthSwitcher(
@@ -246,6 +259,15 @@ fun InsightsScreen(listState: LazyListState = rememberLazyListState()) {
                         range = chosen,
                         onChange = { picking = true },
                         onByMonth = { picked = null },
+                        modifier = Modifier.widthIn(max = 480.dp),
+                    )
+                }
+                val loadedData = (result as? AsyncValue.Data)?.value
+                if (loadedData?.hasFinancedPurchases == true || spendingMode == SpendingMode.Accrual) {
+                    Spacer(Modifier.height(AppSpacing.md))
+                    SpendingModeToggle(
+                        mode = spendingMode,
+                        onSelect = { spendingMode = it },
                         modifier = Modifier.widthIn(max = 480.dp),
                     )
                 }
@@ -318,6 +340,49 @@ fun InsightsScreen(listState: LazyListState = rememberLazyListState()) {
             },
             onDismiss = { picking = false },
             latest = LocalDate.now(),
+        )
+    }
+}
+
+/** Switches Insights between Cash flow (monthly EMI payments) and Purchases (full upfront amount). */
+@Composable
+private fun SpendingModeToggle(
+    mode: SpendingMode,
+    onSelect: (SpendingMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val options = remember {
+        SpendingMode.entries.map {
+            ChoiceOption(
+                key = it,
+                label = it.label,
+                icon = when (it) {
+                    SpendingMode.CashFlow -> Icons.Outlined.EventRepeat
+                    SpendingMode.Accrual -> Icons.AutoMirrored.Outlined.ReceiptLong
+                },
+            )
+        }
+    }
+    Column(
+        modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        ConnectedChoiceRow(
+            options = options,
+            selected = mode,
+            onSelect = onSelect,
+            modifier = Modifier.semantics { contentDescription = "How EMI purchases are counted" },
+        )
+        Spacer(Modifier.height(AppSpacing.xs))
+        Text(
+            when (mode) {
+                SpendingMode.CashFlow -> "Cash flow counts monthly EMI payments as they fall due."
+                SpendingMode.Accrual -> "Purchases counts the full upfront amount on the day you bought it."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = AppSpacing.sm),
         )
     }
 }
@@ -564,7 +629,7 @@ private const val COLLAPSED_ROWS = 5
  */
 @Composable
 private fun WhereMoneyWent(data: InsightsData) {
-    val layout = LocalAppContainer.current.preferences.state.collectAsState().value.insightsCategoriesLayout
+    val layout by LocalAppContainer.current.preferences.collectPreference(AppPrefsState::insightsCategoriesLayout)
     val month = data.month
     if (layout == InsightsCategoriesLayout.Carousel && month != null) {
         WhereMoneyWentCarousel(data, month)

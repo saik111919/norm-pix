@@ -195,7 +195,7 @@ fun TransactionFilterSheet(
             )
             if (showAccounts) {
                 Heading("Accounts")
-                val chosenAccounts = finance.accounts.filter { it.id in accounts }
+                val chosenAccounts = finance.visibleAccounts.filter { it.id in accounts }
                 val accountsSummary = when {
                     chosenAccounts.isEmpty() -> "Any account"
                     chosenAccounts.size <= 2 -> chosenAccounts.joinToString(", ") { it.name }
@@ -208,7 +208,7 @@ fun TransactionFilterSheet(
                                 OptionSheet(
                                     title = "Accounts",
                                     subtitle = "Filter by account",
-                                    options = finance.accounts.map { a ->
+                                    options = finance.visibleAccounts.map { a ->
                                         OptionSheetItem(
                                             key = a.id!!,
                                             label = a.name,

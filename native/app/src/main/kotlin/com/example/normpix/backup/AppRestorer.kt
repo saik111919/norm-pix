@@ -9,10 +9,13 @@ import com.example.normpix.settings.PrefValue
 import com.example.normpix.settings.ProfilePhotos
 import com.example.normpix.wallet.CardsTransfer
 import com.example.normpix.wallet.StoredCard
+import com.example.normpix.wallet.passes.StoredPass
+import com.example.normpix.wallet.vault.StoredIdentity
 import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 /**
@@ -33,6 +36,15 @@ class AppRestorer(private val context: Context, private val container: AppContai
         val cardsFailed: Boolean,
         /** Preferences in the backup that were left as they were on this phone: of a kind the app can't use. */
         val skippedSettings: Int,
+        /** How the loyalty and gift cards in the backup were added (added, already there); null when none or failed. */
+        val passes: Pair<Int, Int>? = null,
+        val passesFailed: Boolean = false,
+        /** How the identity cards and scanned documents in the backup were added (added, already there); null when none or failed. */
+        val identities: Pair<Int, Int>? = null,
+        val identitiesFailed: Boolean = false,
+        /** How many encrypted ID photos and PDF scans were adopted from `app/vault.locked`. */
+        val vaultMediaRestored: Int = 0,
+        val vaultMediaFailed: Boolean = false,
     )
 
     /** One step of a restore, with how to take it back and how to let go of what it kept aside. */
@@ -65,10 +77,18 @@ class AppRestorer(private val context: Context, private val container: AppContai
     }
 
     /**
-     * Restores [wanted] (as far as [plan] has it). [cards] are the saved cards opened with the user's password, for
-     * [BackupPart.Cards]. Throws when a step fails, after taking back the ones before it.
+     * Restores [wanted] (as far as [plan] has it). [cards], [passes], and [identities] are opened from `app/cards.json` with
+     * the user's password for [BackupPart.Cards]; [vaultPassword] opens `app/vault.locked` for [BackupPart.Vault] without
+     * mutating the caller's array. Throws when a replaceable step fails, after taking back the ones before it.
      */
-    suspend fun restore(plan: AppBackupPlan, wanted: Set<BackupPart>, cards: List<StoredCard>?): Restored {
+    suspend fun restore(
+        plan: AppBackupPlan,
+        wanted: Set<BackupPart>,
+        cards: List<StoredCard>?,
+        passes: List<StoredPass> = emptyList(),
+        identities: List<StoredIdentity> = emptyList(),
+        vaultPassword: CharArray? = null,
+    ): Restored {
         val parts = wanted.intersect(plan.parts)
         val finance = container.finance
         val preferences = container.preferences
@@ -77,6 +97,12 @@ class AppRestorer(private val context: Context, private val container: AppContai
         var skipped = 0
         var merge: CardsTransfer.Merge? = null
         var cardsFailed = false
+        var passesMerge: Pair<Int, Int>? = null
+        var passesFailed = false
+        var identitiesMerge: Pair<Int, Int>? = null
+        var identitiesFailed = false
+        var vaultMediaRestored = 0
+        var vaultMediaFailed = false
         try {
             val snapshot = plan.snapshot
             if (BackupPart.Finance in parts && snapshot != null) {
@@ -150,6 +176,32 @@ class AppRestorer(private val context: Context, private val container: AppContai
                 merge = container.cards.addAll(incoming)
                 cardsFailed = merge == null
             }
+            if (BackupPart.Cards in parts && passes.isNotEmpty()) {
+                passesMerge = container.passes.addAll(passes)
+                passesFailed = passesMerge == null
+            }
+            if (BackupPart.Cards in parts && identities.isNotEmpty()) {
+                identitiesMerge = container.identities.addAll(identities)
+                identitiesFailed = identitiesMerge == null
+            }
+            val vaultFile = plan.vaultFile
+            if (BackupPart.Vault in parts && vaultFile != null && vaultPassword != null) {
+                val passwordCopy = vaultPassword.copyOf()
+                try {
+                    var adopted = 0
+                    var adoptError = false
+                    val result = withContext(Dispatchers.IO) {
+                        VaultMediaArchive.readLocked(vaultFile, passwordCopy) { name, bytes ->
+                            val ok = runBlocking { container.identities.media.adoptJpeg(name, bytes) }
+                            if (ok) adopted++ else adoptError = true
+                        }
+                    }
+                    vaultMediaRestored = adopted
+                    vaultMediaFailed = adoptError || result !is VaultMediaArchive.ReadResult.Ok
+                } finally {
+                    passwordCopy.fill('\u0000')
+                }
+            }
         } catch (e: Throwable) {
             withContext(NonCancellable) {
                 financeUndo?.let { runCatching { finance.undo(it) } }
@@ -157,7 +209,18 @@ class AppRestorer(private val context: Context, private val container: AppContai
             }
             throw e
         }
-        return Restored(Undo(finance, financeUndo, steps), merge, cardsFailed, skipped)
+        return Restored(
+            undo = Undo(finance, financeUndo, steps),
+            cards = merge,
+            cardsFailed = cardsFailed,
+            skippedSettings = skipped,
+            passes = passesMerge,
+            passesFailed = passesFailed,
+            identities = identitiesMerge,
+            identitiesFailed = identitiesFailed,
+            vaultMediaRestored = vaultMediaRestored,
+            vaultMediaFailed = vaultMediaFailed,
+        )
     }
 
     /**

@@ -161,7 +161,7 @@ fun LoanDetailsFields(
         OutlinedTextField(
             value = state.borrowed,
             onValueChange = { entered ->
-                state.borrowed = entered.filter { it.isDigit() || it == '.' }
+                state.borrowed = filterAmountInput(state.borrowed, entered, currency.decimals)
                 state.borrowedError = null
                 onBorrowedChange(state.borrowed)
             },
@@ -179,7 +179,17 @@ fun LoanDetailsFields(
         OutlinedTextField(
             value = state.rate,
             onValueChange = { entered ->
-                state.rate = entered.filter { it.isDigit() || it == '.' }
+                // Allow typing more than 2 decimals so Save explains why "8.755" is rejected, while keeping at most one dot.
+                var dotSeen = false
+                state.rate = buildString {
+                    for (c in entered) {
+                        if (c.isDigit()) append(c)
+                        else if (c == '.' && !dotSeen) {
+                            dotSeen = true
+                            append(c)
+                        }
+                    }
+                }
                 state.rateError = null
             },
             modifier = Modifier.fillMaxWidth(),
@@ -201,8 +211,11 @@ fun LoanDetailsFields(
                 )
             },
             selected = state.byEmi,
-            onSelect = {
-                state.byEmi = it
+            onSelect = { wantEmi ->
+                val resolved = result.terms
+                if (wantEmi && state.emi.isBlank() && resolved != null) state.emi = minorToInputText(resolved.emi, currency.decimals)
+                if (!wantEmi && state.months.isBlank() && resolved != null) state.months = resolved.tenureMonths.toString()
+                state.byEmi = wantEmi
                 state.termError = null
             },
         )
@@ -211,7 +224,7 @@ fun LoanDetailsFields(
             OutlinedTextField(
                 value = state.emi,
                 onValueChange = { entered ->
-                    state.emi = entered.filter { it.isDigit() || it == '.' }
+                    state.emi = filterAmountInput(state.emi, entered, currency.decimals)
                     state.termError = null
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -248,7 +261,7 @@ fun LoanDetailsFields(
         Spacer(Modifier.height(AppSpacing.lg))
         PickerFieldRow(PickerField("First EMI date", shortDate(state.firstEmi.atStartOfDay())) { state.pickingDate = true })
         Text(
-            "Each EMI falls on this day of the month. NormPix doesn't record them by itself: you record each one when it's paid.",
+            "Each EMI falls on this day of the month. Turn on Record EMIs automatically below, or record each one on the loan's page.",
             modifier = Modifier.padding(top = AppSpacing.sm, start = AppSpacing.lg),
             color = scheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,

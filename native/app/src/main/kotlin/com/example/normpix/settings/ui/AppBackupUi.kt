@@ -22,6 +22,7 @@ import com.example.normpix.backup.AppBackupPlan
 import com.example.normpix.backup.AppBackupReader
 import com.example.normpix.backup.AppRestorer
 import com.example.normpix.backup.BackupPart
+import com.example.normpix.backup.LockedFile
 import com.example.normpix.finance.ui.SwitchRow
 import com.example.normpix.ui.components.AppHaptics
 import com.example.normpix.ui.components.AppOverlays
@@ -30,8 +31,10 @@ import com.example.normpix.ui.components.EditorSheet
 import com.example.normpix.ui.components.SnackbarKind
 import com.example.normpix.ui.components.rememberAppHaptics
 import com.example.normpix.ui.theme.AppSpacing
+import com.example.normpix.wallet.CardsTransfer
 import com.example.normpix.wallet.StoredCard
 import com.example.normpix.wallet.passes.StoredPass
+import com.example.normpix.wallet.vault.StoredIdentity
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -88,7 +91,12 @@ internal class AppBackupFlows(
         val now = LocalDateTime.now()
         val withCards = cards.forBackup(now, lock.password) ?: return
         val locked = withCards as? CardsForBackup.Locked
-        val source = exporter.gather(now, locked?.file)
+        val source = exporter.gather(
+            now = now,
+            cardsFile = locked?.file,
+            vaultMediaNames = locked?.vaultMediaNames.orEmpty(),
+            vaultLocker = locked?.vaultLocker,
+        )
         var pictures = 0
         val saved = try {
             files.saveStreaming(lock.fileName("normpix-app-backup-${appBackupDate.format(now)}.zip"), lock.mimeType("application/zip")) { out ->
@@ -110,13 +118,15 @@ internal class AppBackupFlows(
             if (source.hasPhoto) add("your profile picture")
             if (source.hasFont) add("your font")
             if (locked != null) {
-                // The cards, and the loyalty and gift cards beside them in the same locked file (2026-11-19).
+                // Saved cards, loyalty/gift cards, and identity records beside them in the same locked file.
                 val held = listOfNotNull(
                     locked.count.takeIf { it > 0 }?.let { count(it, "card") },
                     locked.passes.takeIf { it > 0 }?.let { count(it, "loyalty or gift card", "loyalty and gift cards") },
-                ).joinToString(" and ")
-                add(if (lock.locked) held else "$held, locked with your password")
+                    locked.identities.takeIf { it > 0 }?.let { count(it, "ID or document", "IDs and documents") },
+                ).joinWords()
+                if (held.isNotEmpty()) add(if (lock.locked) held else "$held, locked with your password")
             }
+            if (source.hasVaultMedia) add("ID photos & scans")
         }
         val prefix = if (container.preferences.state.value.dummyDataEnabled) "Sample app backup saved" else "App backup saved"
         snackbars.show("$prefix${lock.said}: ${contents.joinWords()}")
@@ -160,45 +170,174 @@ internal class AppBackupFlows(
         val chosen = overlays.sheet<Set<BackupPart>>(expandable = true) { dismiss -> RestoreChoiceSheet(offer, onDone = dismiss) } ?: return
         if (chosen.isEmpty()) return
 
-        // The saved cards are opened before anything is changed: without their password the user can still go back.
-        var opened: List<StoredCard>? = null
-        // The loyalty and gift cards that came in the same locked file (a version 2 one), added beside the cards once all else is in.
-        var openedPasses: List<StoredPass> = emptyList()
-        if (BackupPart.Cards in chosen) {
-            val file = plan.cardsFile
-            val unlocked = if (file != null) cards.unlock(file, alone = false, password = password) else null
-            if (unlocked != null) {
-                opened = unlocked.cards
-                openedPasses = unlocked.passes
-            } else {
-                if ((chosen - BackupPart.Cards).isEmpty()) return
-                val goOn = overlays.confirm(
-                    title = "Restore without the saved cards?",
-                    message = "The saved cards weren't opened, so they won't be restored. Everything else you picked will be.",
-                    confirmLabel = "Restore the rest",
-                    destructive = true,
-                    icon = Icons.Rounded.Restore,
+        // Locked parts (saved cards/passes/IDs and encrypted ID media) are unlocked before anything is changed.
+        var unlockedCards: UnlockedCards? = null
+        var vaultPassword: CharArray? = null
+        try {
+            var opened: List<StoredCard>? = null
+            var openedPasses: List<StoredPass> = emptyList()
+            var openedIdentities: List<StoredIdentity> = emptyList()
+            var wanted = chosen
+            if (BackupPart.Cards in wanted) {
+                val file = plan.cardsFile
+                val unlocked = if (file != null) cards.unlockWithPassword(file, alone = false, password = password) else null
+                unlockedCards = unlocked
+                if (unlocked != null) {
+                    opened = unlocked.result.cards
+                    openedPasses = unlocked.result.passes
+                    openedIdentities = unlocked.result.identities
+                } else {
+                    if ((wanted - BackupPart.Cards).isEmpty()) return
+                    val goOn = overlays.confirm(
+                        title = "Restore without the saved cards?",
+                        message = "The saved cards weren't opened, so they won't be restored. Everything else you picked will be.",
+                        confirmLabel = "Restore the rest",
+                        destructive = true,
+                        icon = Icons.Rounded.Restore,
+                    )
+                    if (!goOn) return
+                    wanted = wanted - BackupPart.Cards
+                }
+            }
+            if (opened == null && openedPasses.isEmpty() && openedIdentities.isEmpty()) {
+                wanted = wanted - BackupPart.Cards
+            }
+
+            if (BackupPart.Vault in wanted) {
+                val vaultFile = plan.vaultFile
+                if (vaultFile == null) {
+                    wanted = wanted - BackupPart.Vault
+                } else {
+                    val candidate = unlockedCards?.password ?: password?.toCharArray()
+                    try {
+                        vaultPassword = unlockVault(vaultFile, candidate)
+                    } finally {
+                        if (candidate !== unlockedCards?.password) candidate?.fill('\u0000')
+                    }
+                    if (vaultPassword == null) {
+                        if ((wanted - BackupPart.Vault).isEmpty()) return
+                        val goOn = overlays.confirm(
+                            title = "Restore without ID photos & scans?",
+                            message = "The encrypted ID media wasn't opened, so it won't be restored. Everything else you picked will be.",
+                            confirmLabel = "Restore the rest",
+                            destructive = true,
+                            icon = Icons.Rounded.Restore,
+                        )
+                        if (!goOn) return
+                        wanted = wanted - BackupPart.Vault
+                    }
+                }
+            }
+            if (wanted.isEmpty()) return
+
+            val restored = try {
+                restorer.restore(
+                    plan = plan,
+                    wanted = wanted,
+                    cards = if (offer.cardsOn) opened else null,
+                    passes = openedPasses,
+                    identities = openedIdentities,
+                    vaultPassword = vaultPassword,
                 )
-                if (!goOn) return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                overlays.alert(
+                    "The backup couldn't be restored",
+                    "Nothing was changed.",
+                    icon = Icons.Outlined.ErrorOutline,
+                )
+                return
+            }
+            haptics.success()
+            tell(
+                plan = plan,
+                wanted = wanted,
+                restored = restored,
+                cardsOn = offer.cardsOn,
+                passes = restored.passes,
+                hadPasses = openedPasses.isNotEmpty(),
+                identities = restored.identities,
+                hadIdentities = openedIdentities.isNotEmpty(),
+            )
+        } finally {
+            unlockedCards?.wipe()
+            vaultPassword?.fill('\u0000')
+        }
+    }
+
+    private sealed interface VaultProbe {
+        data object Valid : VaultProbe
+
+        data object WrongPassword : VaultProbe
+
+        data class Invalid(val reason: String) : VaultProbe
+    }
+
+    private fun probeVaultPassword(vaultFile: File, password: CharArray): VaultProbe = try {
+        vaultFile.inputStream().buffered().use { raw ->
+            when (val opening = LockedFile.open(raw)) {
+                is LockedFile.Opening.Invalid -> VaultProbe.Invalid(opening.reason)
+                is LockedFile.Opening.Locked -> {
+                    val unlocked = opening.unlock(password)
+                    if (unlocked != null) {
+                        unlocked.close()
+                        VaultProbe.Valid
+                    } else {
+                        VaultProbe.WrongPassword
+                    }
+                }
             }
         }
-        val wanted = if (opened == null) chosen - BackupPart.Cards else chosen
+    } catch (_: Exception) {
+        VaultProbe.Invalid(LockedFile.DAMAGED)
+    }
 
-        val restored = try {
-            restorer.restore(plan, wanted, opened)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            overlays.alert(
-                "The backup couldn't be restored",
-                "Nothing was changed.",
-                icon = Icons.Outlined.ErrorOutline,
-            )
-            return
+    /**
+     * Verifies a password that opens [vaultFile] (`app/vault.locked`), trying [candidate] first without prompting and asking the
+     * user only if needed. Returns a newly owned [CharArray] that the caller MUST zero in `finally`, or null if cancelled/invalid.
+     */
+    private suspend fun unlockVault(vaultFile: File, candidate: CharArray?): CharArray? {
+        if (candidate != null) {
+            val probe = overlays.loading("Opening ID photos & scans") {
+                withContext(Dispatchers.IO) { probeVaultPassword(vaultFile, candidate) }
+            } ?: return null
+            when (probe) {
+                VaultProbe.Valid -> return candidate.copyOf()
+                VaultProbe.WrongPassword -> Unit
+                is VaultProbe.Invalid -> {
+                    overlays.alert("Can't open ID photos & scans", probe.reason, icon = Icons.Outlined.ErrorOutline)
+                    return null
+                }
+            }
         }
-        val passes = if (openedPasses.isEmpty()) null else container.passes.addAll(openedPasses)
-        haptics.success()
-        tell(plan, wanted, restored, offer.cardsOn, passes, openedPasses.isNotEmpty())
+        var error: String? = null
+        while (true) {
+            val shownError = error
+            val typed = overlays.sheet<String> { dismiss ->
+                BackupPasswordSheet(error = shownError, onDone = dismiss)
+            } ?: return null
+            val chars = typed.toCharArray()
+            val probe = overlays.loading("Opening ID photos & scans") {
+                withContext(Dispatchers.IO) { probeVaultPassword(vaultFile, chars) }
+            }
+            if (probe == null) {
+                chars.fill('\u0000')
+                return null
+            }
+            when (probe) {
+                VaultProbe.Valid -> return chars
+                VaultProbe.WrongPassword -> {
+                    chars.fill('\u0000')
+                    error = "That password doesn't open the ID photos & scans. Try again."
+                }
+                is VaultProbe.Invalid -> {
+                    chars.fill('\u0000')
+                    overlays.alert("Can't open ID photos & scans", probe.reason, icon = Icons.Outlined.ErrorOutline)
+                    return null
+                }
+            }
+        }
     }
 
     /** Says what was restored, in a snackbar with Undo for as long as anything of it can be taken back. */
@@ -211,6 +350,10 @@ internal class AppBackupFlows(
         passes: Pair<Int, Int>? = null,
         /** Whether the backup had any loyalty and gift cards to add. */
         hadPasses: Boolean = false,
+        /** What adding the identity cards and scanned documents came to (added, already there), or null when they couldn't be saved. */
+        identities: Pair<Int, Int>? = null,
+        /** Whether the backup had any identity records to add. */
+        hadIdentities: Boolean = false,
     ) {
         val done = buildList {
             if (BackupPart.Finance in wanted) add("finance data")
@@ -224,9 +367,9 @@ internal class AppBackupFlows(
             if (BackupPart.Cards in wanted) {
                 when {
                     restored.cardsFailed -> add("The saved cards couldn't be saved")
-                    merge == null -> add("The saved cards were left out")
+                    merge == null -> if (cardsOn) add("The saved cards were left out")
                     merge.refused -> add("The saved cards were left out: Store cards is off")
-                    // A file of loyalty and gift cards only (no card in it): nothing to say about cards.
+                    // A file of loyalty/gift cards or IDs only (no card in it): nothing to say about cards.
                     merge.added.isEmpty() && merge.alreadyThere == 0 -> Unit
                     merge.added.isEmpty() -> add("Every saved card was already in Wallet")
                     merge.alreadyThere == 0 -> add("${count(merge.added.size, "card")} added to Wallet")
@@ -242,6 +385,20 @@ internal class AppBackupFlows(
                     else -> add("${count(passes.first, "loyalty or gift card", "loyalty and gift cards")} added to Wallet")
                 }
             }
+            if (hadIdentities) {
+                when {
+                    identities == null -> add("The IDs and documents couldn't be saved")
+                    identities.first == 0 -> add("Every ID and document was already in Wallet")
+                    else -> add("${count(identities.first, "ID or document", "IDs and documents")} added to Wallet")
+                }
+            }
+            if (BackupPart.Vault in wanted) {
+                when {
+                    restored.vaultMediaFailed && restored.vaultMediaRestored == 0 -> add("ID photos & scans couldn't be restored")
+                    restored.vaultMediaFailed -> add("${count(restored.vaultMediaRestored, "ID photo or scan", "ID photos and scans")} restored, some couldn't be saved")
+                    restored.vaultMediaRestored > 0 -> add("${count(restored.vaultMediaRestored, "ID photo or scan", "ID photos and scans")} added to Wallet")
+                }
+            }
             val settingsLeft = restored.skippedSettings + (if (BackupPart.Settings in wanted) plan.skippedSettings else 0)
             if (settingsLeft > 0) add("${count(settingsLeft, "setting")} couldn't be used and stayed as they were")
             if (BackupPart.Reminders in wanted && plan.skippedReminders > 0) add("${count(plan.skippedReminders, "reminder")} couldn't be read")
@@ -249,8 +406,16 @@ internal class AppBackupFlows(
         val message = (listOfNotNull(if (done.isEmpty()) null else "Backup restored: ${done.joinWords()}") + notes)
             .joinToString(". ")
             .ifEmpty { "Backup restored" }
-        val cardsAdded = merge != null && merge.added.isNotEmpty()
-        offerUndo(message, restored, cardsAdded, warn = restored.cardsFailed)
+        val cardsAdded = (merge != null && merge.added.isNotEmpty()) ||
+            (passes != null && passes.first > 0) ||
+            (identities != null && identities.first > 0) ||
+            restored.vaultMediaRestored > 0
+        offerUndo(
+            message,
+            restored,
+            cardsAdded,
+            warn = restored.cardsFailed || restored.passesFailed || restored.identitiesFailed || restored.vaultMediaFailed,
+        )
     }
 
     private fun offerUndo(message: String, restored: AppRestorer.Restored, cardsAdded: Boolean, warn: Boolean) {
@@ -336,16 +501,22 @@ internal fun RestoreChoiceSheet(offer: RestoreOffer, onDone: (Set<BackupPart>?) 
     var reminders by remember { mutableStateOf(true) }
     var profile by remember { mutableStateOf(true) }
     var cards by remember { mutableStateOf(true) }
+    var vault by remember { mutableStateOf(true) }
 
     val hasProfile = BackupPart.Profile in parts
     val hasFont = BackupPart.Font in parts
+    // A version 2+ cards file also carries loyalty/gift cards or IDs, which stay available even while Store cards is off.
+    val cardsFileVersion = plan.cardsFile?.let { CardsTransfer.fileVersion(it) }
+    val hasPassesOrIdsFile = cardsFileVersion != null && cardsFileVersion >= 2
+    val canRestoreCardsPart = offer.cardsOn || hasPassesOrIdsFile
     val chosen = buildSet<BackupPart> {
         if (BackupPart.Finance in parts && finance) add(BackupPart.Finance)
         if (BackupPart.Settings in parts && settings) add(BackupPart.Settings)
         if (BackupPart.Reminders in parts && reminders) add(BackupPart.Reminders)
         if (hasProfile && profile) add(BackupPart.Profile)
         if (hasFont && profile) add(BackupPart.Font)
-        if (BackupPart.Cards in parts && cards && offer.cardsOn) add(BackupPart.Cards)
+        if (BackupPart.Cards in parts && cards && canRestoreCardsPart) add(BackupPart.Cards)
+        if (BackupPart.Vault in parts && vault) add(BackupPart.Vault)
     }
     val scheme = MaterialTheme.colorScheme
 
@@ -430,19 +601,38 @@ internal fun RestoreChoiceSheet(offer: RestoreOffer, onDone: (Set<BackupPart>?) 
         }
         if (BackupPart.Cards in parts) {
             SwitchRow(
-                title = "Saved cards",
-                checked = cards && offer.cardsOn,
-                enabled = offer.cardsOn,
+                title = when {
+                    !offer.cardsOn && (cardsFileVersion ?: 0) >= 3 -> "Passes and IDs"
+                    !offer.cardsOn && hasPassesOrIdsFile -> "Loyalty and gift cards"
+                    else -> "Saved cards"
+                },
+                checked = cards && canRestoreCardsPart,
+                enabled = canRestoreCardsPart,
                 onChange = {
                     haptics.selection()
                     cards = it
                 },
                 subtitle = when {
+                    !offer.cardsOn && (cardsFileVersion ?: 0) >= 3 -> "Store cards is off on this phone, so payment cards are left out and only your " +
+                        "loyalty cards and IDs are added. You'll be asked for the password they are locked with."
+                    !offer.cardsOn && hasPassesOrIdsFile -> "Store cards is off on this phone, so payment cards are left out and only your " +
+                        "loyalty and gift cards are added. You'll be asked for the password they are locked with."
                     !offer.cardsOn -> "Store cards is off on this phone (Settings > Wallet & Cards), so these are left out."
                     offer.cvvOn -> "Added to the cards you have; none are replaced. You'll be asked for the password they are locked with."
                     else -> "Added to the cards you have; none are replaced. Save CVV is off on this phone, so they arrive without a " +
                         "CVV. You'll be asked for the password they are locked with."
                 },
+            )
+        }
+        if (BackupPart.Vault in parts) {
+            SwitchRow(
+                title = "ID photos & scans",
+                checked = vault,
+                onChange = {
+                    haptics.selection()
+                    vault = it
+                },
+                subtitle = "Encrypted identity card photos and scanned PDF pages. Added to your vault; none are replaced.",
             )
         }
     }

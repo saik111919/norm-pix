@@ -13,7 +13,10 @@ import androidx.compose.runtime.remember
 import com.example.normpix.banks.BankCatalog
 import com.example.normpix.finance.data.FinanceRepository
 import com.example.normpix.finance.data.FinanceSnapshot
+import com.example.normpix.finance.data.ForecloseLoanRequest
 import com.example.normpix.finance.data.LedgerCheckResult
+import com.example.normpix.finance.data.PurchaseEmiRequest
+import com.example.normpix.finance.data.PurchaseEmiResult
 import com.example.normpix.finance.data.TransactionPictures
 import com.example.normpix.finance.domain.Account
 import com.example.normpix.finance.domain.CardBillExpense
@@ -30,11 +33,14 @@ import com.example.normpix.finance.domain.RecurringRule
 import com.example.normpix.finance.domain.RepeatSchedule
 import com.example.normpix.finance.domain.SavingsGoal
 import com.example.normpix.finance.domain.DebtEntry
+import com.example.normpix.finance.share.ImportContext
 import com.example.normpix.finance.domain.SelfTransferPair
 import com.example.normpix.finance.domain.SplitPart
 import com.example.normpix.finance.domain.Tag
 import com.example.normpix.finance.domain.asTransfer
 import com.example.normpix.navigation.LocalAppPreferences
+import com.example.normpix.settings.AppPrefsState
+import com.example.normpix.settings.collectPreference
 import java.io.File
 import java.time.LocalDateTime
 import kotlinx.coroutines.CancellationException
@@ -43,6 +49,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -85,7 +93,7 @@ data class FinanceState(
     val debts: List<DebtEntry> = emptyList(),
 ) {
     /** What each person owes the user (positive) or is owed by them (negative), by person id; settled people are left out. */
-    val debtBalances: Map<Long, Long> by lazy(LazyThreadSafetyMode.NONE) { com.example.normpix.finance.domain.debtBalances(debts) }
+    val debtBalances: Map<Long, Long> by lazy(LazyThreadSafetyMode.PUBLICATION) { com.example.normpix.finance.domain.debtBalances(debts) }
 
     /** The records with person [personId], newest first. */
     fun debtsWith(personId: Long): List<DebtEntry> =
@@ -94,25 +102,87 @@ data class FinanceState(
     val money: MoneyFormatter = MoneyFormatter(currency, hidden = amountsHidden)
 
     /** Every bank accounts and cards can belong to: the built-in directory plus the user's own. */
-    val catalog: BankCatalog by lazy(LazyThreadSafetyMode.NONE) { BankCatalog(customBanks) }
+    val catalog: BankCatalog by lazy(LazyThreadSafetyMode.PUBLICATION) { BankCatalog(customBanks) }
 
-    val activeAccounts: List<Account> get() = accounts.filter { !it.archived }
+    private val accountsById: Map<Long, Account> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap(accounts.size) { for (a in accounts) a.id?.let { put(it, a) } }
+    }
 
-    fun account(id: Long?): Account? = id?.let { wanted -> accounts.firstOrNull { it.id == wanted } }
+    private val categoriesById: Map<Long, Category> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap(categories.size) { for (c in categories) c.id?.let { put(it, c) } }
+    }
 
-    fun category(id: Long?): Category? = id?.let { wanted -> categories.firstOrNull { it.id == wanted } }
+    private val peopleById: Map<Long, Person> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap(people.size) { for (p in people) p.id?.let { put(it, p) } }
+    }
 
-    fun person(id: Long?): Person? = id?.let { wanted -> people.firstOrNull { it.id == wanted } }
+    private val tagsById: Map<Long, Tag> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap(tags.size) { for (t in tags) t.id?.let { put(it, t) } }
+    }
 
-    fun tag(id: Long?): Tag? = id?.let { wanted -> tags.firstOrNull { it.id == wanted } }
+    private val goalsById: Map<Long, SavingsGoal> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap(goals.size) { for (g in goals) g.id?.let { put(it, g) } }
+    }
 
-    fun goal(id: Long?): SavingsGoal? = id?.let { wanted -> goals.firstOrNull { it.id == wanted } }
+    val activeAccounts: List<Account> by lazy(LazyThreadSafetyMode.PUBLICATION) { accounts.filter { !it.archived } }
+
+    /** Top-level accounts shown in Wallet and pickers (excludes hidden child EMI sub-loans). */
+    val visibleAccounts: List<Account> by lazy(LazyThreadSafetyMode.PUBLICATION) { accounts.filter { !it.isSubLoan } }
+
+    /** Active top-level accounts shown in Wallet and pickers (excludes archived accounts and child EMI sub-loans). */
+    val visibleActiveAccounts: List<Account> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        accounts.filter { !it.archived && !it.isSubLoan }
+    }
+
+    /** Child EMI sub-loans tied to [parentId]. */
+    fun subLoansOf(parentId: Long): List<Account> = accounts.filter { it.loan?.parentAccountId == parentId }
+
+    /** Outstanding principal across all child EMI sub-loans, as a positive minor-unit amount. */
+    val activeEmiTotal: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var sum = 0L
+        for (a in accounts) {
+            if (a.isSubLoan) {
+                val id = a.id ?: continue
+                val b = balances[id] ?: 0L
+                if (b < 0L) sum -= b
+            }
+        }
+        sum
+    }
+
+    /** Effective balance of [cardId] including unbilled principal on its child EMI sub-loans. */
+    fun effectiveCardBalance(cardId: Long): Long =
+        com.example.normpix.finance.domain.effectiveCardBalance(cardId, balances, accounts)
+
+    /** Pure ledger slice consumed by [com.example.normpix.finance.share.SharedTransactionImport.prefill]. */
+    fun toImportContext(): ImportContext = ImportContext(
+        activeAccounts = activeAccounts,
+        categories = categories,
+        catalog = catalog,
+        money = money,
+    )
+
+    fun account(id: Long?): Account? = id?.let(accountsById::get)
+
+    fun category(id: Long?): Category? = id?.let(categoriesById::get)
+
+    /** "Food & dining › Groceries" for a sub-category; just the name for a top-level one. O(1) via [categoriesById]. */
+    fun categoryPath(category: Category): String {
+        val parent = category.parentId?.let(categoriesById::get) ?: return category.name
+        return "${parent.name} › ${category.name}"
+    }
+
+    fun person(id: Long?): Person? = id?.let(peopleById::get)
+
+    fun tag(id: Long?): Tag? = id?.let(tagsById::get)
+
+    fun goal(id: Long?): SavingsGoal? = id?.let(goalsById::get)
 
     /** The tags of [ids] that exist, by name: what a transaction's chips show. */
     fun tagsOf(ids: Set<Long>): List<Tag> = if (ids.isEmpty()) emptyList() else tags.filter { it.id in ids }
 
     /** The people a new expense can be spent on. */
-    val activePeople: List<Person> get() = people.filter { !it.archived }
+    val activePeople: List<Person> by lazy(LazyThreadSafetyMode.PUBLICATION) { people.filter { !it.archived } }
 
     fun categoriesOf(type: CategoryType, includeArchived: Boolean = false): List<Category> =
         categories.filter { it.type == type && (includeArchived || !it.archived) }
@@ -120,23 +190,32 @@ data class FinanceState(
     fun balanceOf(accountId: Long): Long = balances[accountId] ?: 0
 
     /** Sum of every account's balance (archived accounts still hold money). What is owed counts against it. */
-    val totalBalance: Long get() = balances.values.sum()
+    val totalBalance: Long by lazy(LazyThreadSafetyMode.PUBLICATION) { balances.values.sum() }
 
     /** What the accounts hold: the balances above zero, added up. */
-    val heldBalance: Long get() = balances.values.filter { it > 0 }.sum()
+    val heldBalance: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var sum = 0L
+        for (v in balances.values) if (v > 0) sum += v
+        sum
+    }
 
     /** What is owed - a card's bill, a loan: the balances below zero, added up, as a positive amount. */
-    val owedBalance: Long get() = -balances.values.filter { it < 0 }.sum()
+    val owedBalance: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        var sum = 0L
+        for (v in balances.values) if (v < 0) sum -= v
+        sum
+    }
 
     /**
      * The account new transactions start with: the chosen default if it's
-     * still active, otherwise the first active account.
+     * still active and not a hidden sub-loan, otherwise the first active
+     * non-loan account (falling back to any visible active account).
      */
     val defaultAccount: Account?
         get() {
             val chosen = account(defaultAccountId)
-            if (chosen != null && !chosen.archived) return chosen
-            return activeAccounts.firstOrNull()
+            if (chosen != null && !chosen.archived && !chosen.isSubLoan) return chosen
+            return visibleActiveAccounts.firstOrNull { !it.isLoan } ?: visibleActiveAccounts.firstOrNull()
         }
 }
 
@@ -207,35 +286,23 @@ class FinanceController(
     }
 
     private suspend fun reload(status: FinanceStatus) {
-        val accounts = repository.accounts()
-        val categories = repository.categories()
-        // As of today: an entry dated ahead moves its account on its own day (see `settledCutoff`).
-        val asOf = repository.settledCutoff()
-        val balances = repository.accountBalances(asOf = asOf)
-        val upcoming = repository.countFrom(asOf)
-        val defaultAccountId = repository.defaultAccountId()
-        val code = repository.currencyCode()
-        val customBanks = repository.customBanks()
-        val people = repository.people()
-        val tags = repository.tags()
-        val goals = repository.goals()
-        val debts = repository.debts()
+        val ref = repository.referenceData()
         val previous = _state.value
         _state.value = previous.copy(
             status = status,
             revision = previous.revision + 1,
-            accounts = accounts,
-            categories = categories,
-            balances = balances,
-            defaultAccountId = defaultAccountId,
-            customBanks = customBanks,
-            people = people,
-            currency = if (code != previous.currency.code) CurrencySpec.byCode(code) else previous.currency,
-            asOf = asOf,
-            upcomingCount = upcoming,
-            tags = tags,
-            goals = goals,
-            debts = debts,
+            accounts = ref.accounts,
+            categories = ref.categories,
+            balances = ref.balances,
+            defaultAccountId = ref.defaultAccountId,
+            customBanks = ref.customBanks,
+            people = ref.people,
+            currency = if (ref.currencyCode != previous.currency.code) CurrencySpec.byCode(ref.currencyCode) else previous.currency,
+            asOf = ref.asOf,
+            upcomingCount = ref.upcomingCount,
+            tags = ref.tags,
+            goals = ref.goals,
+            debts = ref.debts,
         )
     }
 
@@ -250,6 +317,37 @@ class FinanceController(
     /** Saves [t], doing to its picture what [picture] says ([t]'s own `picture` is what it has now). */
     suspend fun saveTransaction(t: FinanceTransaction, picture: PictureEdit = PictureEdit.Unchanged): FinanceTransaction =
         withPicture(t, picture) { toSave -> mutate { it.saveTransaction(toSave) } }
+
+    /**
+     * Saves [t] (with its [picture] change) so that it can be taken back for a few moments (see [undoable]).
+     * Any replaced picture is kept until [settle] so Undo restores it too, and a newly kept picture is cleaned
+     * up on [settle] if the save is undone.
+     */
+    suspend fun saveTransactionUndoably(
+        t: FinanceTransaction,
+        picture: PictureEdit = PictureEdit.Unchanged,
+    ): FinanceUndo {
+        val store = pictures
+        if (store == null || picture == PictureEdit.Unchanged) {
+            return undoable {
+                mutate { it.saveTransaction(t) }
+                emptyList()
+            }
+        }
+        return pictureLock.withLock {
+            val before = t.id?.let { repository.transactionById(it)?.picture }
+            val name = (picture as? PictureEdit.Attach)?.let { store.keep(it.draft) }
+            try {
+                undoable {
+                    mutate { it.saveTransaction(t.copy(picture = name)) }
+                    listOfNotNull(before, name).distinct()
+                }
+            } catch (e: Throwable) {
+                withContext(NonCancellable) { store.delete(name) }
+                throw e
+            }
+        }
+    }
 
     /**
      * Saves [t] by [save] with its picture changed as [edit] says. A new picture is kept first, so the row can name it,
@@ -477,6 +575,74 @@ class FinanceController(
     suspend fun stopLoanEmis(loanId: Long): RecurringRule? = mutate { it.stopLoanEmis(loanId) }
 
     /**
+     * Creates a bulk-purchase or credit-card EMI plan (see [FinanceRepository.createPurchaseEmi]), handling any attached receipt
+     * [picture] under [pictureLock] just like [saveTransaction].
+     */
+    suspend fun createPurchaseEmi(
+        request: PurchaseEmiRequest,
+        picture: PictureEdit = PictureEdit.Unchanged,
+    ): PurchaseEmiResult {
+        val store = pictures
+        if (store == null || picture == PictureEdit.Unchanged) return mutate { it.createPurchaseEmi(request) }
+        return pictureLock.withLock {
+            val name = (picture as? PictureEdit.Attach)?.let { store.keep(it.draft) }
+            try {
+                mutate { it.createPurchaseEmi(request.copy(picture = name)) }
+            } catch (e: Throwable) {
+                withContext(NonCancellable) { store.delete(name) }
+                throw e
+            }
+        }
+    }
+
+    /**
+     * Creates a bulk-purchase or credit-card EMI plan so that it can be taken back for a few moments (see [undoable]), keeping
+     * any attached receipt [picture] until [settle] cleans up orphaned files if undone.
+     */
+    suspend fun createPurchaseEmiUndoably(
+        request: PurchaseEmiRequest,
+        picture: PictureEdit = PictureEdit.Unchanged,
+    ): Pair<PurchaseEmiResult, FinanceUndo> {
+        val store = pictures
+        if (store == null || picture == PictureEdit.Unchanged) {
+            lateinit var result: PurchaseEmiResult
+            val undo = undoable {
+                result = mutate { it.createPurchaseEmi(request) }
+                emptyList()
+            }
+            return result to undo
+        }
+        return pictureLock.withLock {
+            val name = (picture as? PictureEdit.Attach)?.let { store.keep(it.draft) }
+            try {
+                lateinit var result: PurchaseEmiResult
+                val undo = undoable {
+                    result = mutate { it.createPurchaseEmi(request.copy(picture = name)) }
+                    listOfNotNull(name)
+                }
+                result to undo
+            } catch (e: Throwable) {
+                withContext(NonCancellable) { store.delete(name) }
+                throw e
+            }
+        }
+    }
+
+    /** Closes a loan or bulk-purchase EMI early in one SQL transaction (see [FinanceRepository.forecloseLoan]). */
+    suspend fun forecloseLoan(request: ForecloseLoanRequest): List<FinanceTransaction> =
+        mutate { it.forecloseLoan(request) }
+
+    /** [forecloseLoan], so that it can be taken back for a few moments (see [undoable]). */
+    suspend fun forecloseLoanUndoably(request: ForecloseLoanRequest): Pair<List<FinanceTransaction>, FinanceUndo> {
+        lateinit var result: List<FinanceTransaction>
+        val undo = undoable {
+            result = mutate { it.forecloseLoan(request) }
+            emptyList()
+        }
+        return result to undo
+    }
+
+    /**
      * Saves [transactions] together - a bank statement's rows - all of them or none, each checked as a single save is (see
      * [FinanceRepository.saveTransactions]). What it saved can be taken back for a few moments (see [undoable]).
      */
@@ -569,7 +735,7 @@ val LocalFinance = compositionLocalOf<FinanceController> { error("No FinanceCont
 @Composable
 fun rememberFinanceState(): FinanceState {
     val state = LocalFinance.current.state.collectAsState().value
-    val hidden = LocalAppPreferences.current?.state?.collectAsState()?.value?.amountsHidden == true
+    val hidden = LocalAppPreferences.current?.collectPreference(AppPrefsState::amountsHidden)?.value == true
     return remember(state, hidden) { if (hidden) state.copy(amountsHidden = true) else state }
 }
 
@@ -583,6 +749,17 @@ sealed interface AsyncValue<out T> {
 }
 
 /**
+ * Collects a derived slice of [FinanceState], recomposing only when that slice changes (e.g. [FinanceState.status]
+ * or [FinanceState.revision]) rather than on every unrelated state field. [selector] must be stateless.
+ */
+@Composable
+internal fun <T> FinanceController.collectState(selector: (FinanceState) -> T): State<T> {
+    val initial = remember(this) { selector(state.value) }
+    val flow = remember(this) { state.map(selector).distinctUntilChanged() }
+    return flow.collectAsState(initial = initial)
+}
+
+/**
  * Runs [query] against the finance repository and exposes its result. Re-runs
  * automatically whenever finance data changes ([FinanceState.revision]) or
  * [key] changes, keeping the previous result available while refreshing so
@@ -591,7 +768,7 @@ sealed interface AsyncValue<out T> {
 @Composable
 fun <T> rememberFinanceQuery(key: Any?, query: suspend FinanceRepository.() -> T): State<AsyncValue<T>> {
     val finance = LocalFinance.current
-    val revision = finance.state.collectAsState().value.revision
+    val revision by finance.collectState(FinanceState::revision)
     val result = remember { mutableStateOf<AsyncValue<T>>(AsyncValue.Loading) }
     val retry = remember { mutableIntStateOf(0) }
     LaunchedEffect(revision, key, retry.intValue) {

@@ -16,7 +16,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -345,11 +345,12 @@ fun NormPixTheme(
     // The window behind the app takes the app's background, not the system's: the app's light / dark choice can differ,
     // and any moment nothing is drawn over it (a page arriving, the keyboard resizing) would flash the wrong one.
     val view = LocalView.current
-    SideEffect {
-        if (!paintWindow) return@SideEffect
+    val surfaceArgb = scheme.surface.toArgb()
+    LaunchedEffect(paintWindow, surfaceArgb, view) {
+        if (!paintWindow) return@LaunchedEffect
         var host: Context? = view.context
         while (host is ContextWrapper && host !is Activity) host = host.baseContext
-        (host as? Activity)?.window?.setBackgroundDrawable(scheme.surface.toArgb().toDrawable())
+        (host as? Activity)?.window?.setBackgroundDrawable(surfaceArgb.toDrawable())
     }
     CompositionLocalProvider(LocalAppStatusColors provides status) {
         MaterialTheme(

@@ -1,10 +1,13 @@
 package com.example.normpix.ui.components
 
 import android.content.Context
+import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.util.LruCache
+import androidx.core.graphics.createBitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
@@ -18,6 +21,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
@@ -28,6 +33,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.caverock.androidsvg.PreserveAspectRatio
@@ -39,10 +45,22 @@ import com.example.normpix.wallet.BankLogoFile
 import com.example.normpix.wallet.BankLogoResolver
 import com.example.normpix.wallet.BankMarks
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
-/** Parsed SVG assets, shared across the app (parsing is the expensive part). */
+/** Parsed SVG assets and bounded raster cache shared across the app (parsing and per-frame vector rasterizing are both avoided). */
 internal object SvgCache {
+    private const val MAX_BITMAP_CACHE_BYTES = 8 * 1024 * 1024
+    private const val MAX_CACHE_SIDE = 512
+    private const val NO_TINT = Long.MIN_VALUE
+
     private val cache = ConcurrentHashMap<String, Loaded>()
+
+    private data class BitmapKey(val path: String, val width: Int, val height: Int, val tintArgb: Long)
+
+    private val bitmaps = object : LruCache<BitmapKey, ImageBitmap>(MAX_BITMAP_CACHE_BYTES) {
+        override fun sizeOf(key: BitmapKey, value: ImageBitmap): Int =
+            (value.width * value.height * 4).coerceAtLeast(1)
+    }
 
     /** A cache slot: [svg] is null when the asset is missing or can't be used. */
     private class Loaded(val svg: SVG?)
@@ -50,6 +68,39 @@ internal object SvgCache {
     fun get(context: Context, path: String): SVG? = cache.getOrPut(path) {
         Loaded(runCatching { SVG.getFromAsset(context.assets, path) }.getOrNull()?.let(::scalable))
     }.svg
+
+    /**
+     * Rasterizes [svg] at [width]x[height] (with optional [tint]) once and caches the resulting [ImageBitmap], so scrolling
+     * lists and animated cards blit a GPU texture instead of re-walking the SVG DOM and allocating `saveLayer`/`Paint` every frame.
+     * Returns null when the box is too large to cache or bitmap creation fails (caller falls back to direct rendering).
+     */
+    fun raster(svg: SVG, path: String, width: Int, height: Int, tint: Color?): ImageBitmap? {
+        if (width !in 1..MAX_CACHE_SIDE || height !in 1..MAX_CACHE_SIDE) return null
+        val key = BitmapKey(path, width, height, tint?.let { it.toArgb().toLong() and 0xFFFF_FFFFL } ?: NO_TINT)
+        bitmaps.get(key)?.let { return it }
+        val image = runCatching {
+            val bmp = createBitmap(width, height)
+            val canvas = AndroidCanvas(bmp)
+            val options = RenderOptions.create()
+                .viewPort(0f, 0f, width.toFloat(), height.toFloat())
+                .preserveAspectRatio(PreserveAspectRatio.LETTERBOX)
+            svg.renderToCanvas(canvas, options)
+            if (tint != null) {
+                val paint = Paint().apply {
+                    color = tint.toArgb()
+                    xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+                }
+                canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+            }
+            bmp.asImageBitmap()
+        }.getOrNull() ?: return null
+        bitmaps.put(key, image)
+        return image
+    }
+
+    internal fun bitmapCount(): Int = bitmaps.putCount()
+
+    internal fun clearBitmaps() = bitmaps.evictAll()
 
     /**
      * Makes [svg] scale to whatever box it is drawn into. AndroidSVG only scales a
@@ -91,6 +142,14 @@ fun SvgAsset(path: String, modifier: Modifier = Modifier, tint: Color? = null) {
     val context = LocalContext.current
     val svg = remember(path) { SvgCache.get(context, path) } ?: return
     Canvas(modifier) {
+        val w = size.width.roundToInt()
+        val h = size.height.roundToInt()
+        if (w <= 0 || h <= 0) return@Canvas
+        val cached = SvgCache.raster(svg, path, w, h, tint)
+        if (cached != null) {
+            drawImage(cached, dstSize = IntSize(w, h))
+            return@Canvas
+        }
         drawIntoCanvas { canvas ->
             val native = canvas.nativeCanvas
             val options = RenderOptions.create()

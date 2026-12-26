@@ -117,8 +117,13 @@ object StatementLayout {
      */
     fun guess(sheet: StatementSheet): StatementMapping {
         val best = HashMap<StatementField, Pair<Int, Int>>() // field -> (priority, column)
+        val directions = mutableListOf<Int>()
         for ((column, name) in sheet.header.withIndex()) {
             val role = roleOf(name) ?: continue
+            if (role.field == StatementField.Direction) {
+                directions += column
+                continue
+            }
             val current = best[role.field]
             if (current == null || role.priority < current.first) best[role.field] = role.priority to column
         }
@@ -134,8 +139,16 @@ object StatementLayout {
             return mapping.withDescriptionFallback(sheet)
         }
         mapping = mapping.copy(amount = best[StatementField.Amount]?.second)
-        val marker = best[StatementField.Direction]?.second
-        if (mapping.amount != null && marker != null && sheet.values(marker).let { values -> values.isNotEmpty() && values.all { StatementAmounts.sideOf(it) != null } }) {
+        if (mapping.amount != null) {
+            // A generic Type (UPI, IMPS...) often precedes a separate Dr/Cr column. A footer or a
+            // repeated header must not flip every debit into income by disabling that column.
+            val marker = directions.sortedBy { keyOf(sheet.header[it]) in genericTypes }
+                .firstOrNull { column ->
+                    val values = sheet.values(column)
+                    if (keyOf(sheet.header[column]) in genericTypes) {
+                        values.isNotEmpty() && values.all { StatementAmounts.sideOf(it) != null }
+                    } else values.any { StatementAmounts.sideOf(it) != null }
+                }
             mapping = mapping.copy(direction = marker)
         }
         return mapping.withDescriptionFallback(sheet)
@@ -157,7 +170,11 @@ object StatementLayout {
     private class Role(val field: StatementField, val priority: Int)
 
     /** A header cell as letters and digits only, lower case, without what is in brackets ("Amount (INR)" is "amount"). */
-    internal fun keyOf(header: String): String = header.lowercase().replace(Regex("""\(.*?\)"""), " ").replace(Regex("[^a-z0-9]"), "")
+    internal fun keyOf(header: String): String = header.lowercase().replace(brackets, " ").replace(punctuation, "")
+
+    private val brackets = Regex("""\([^()]*\)""")
+    private val punctuation = Regex("[^a-z0-9]")
+    private val genericTypes = setOf("type", "transactiontype", "txntype", "trantype", "indicator")
 
     private val dateKeys = mapOf(
         "date" to 0, "txndate" to 0, "transactiondate" to 0, "trandate" to 0, "transdate" to 0, "txndt" to 0, "trandt" to 0,
@@ -199,6 +216,7 @@ object StatementLayout {
         if (key.isEmpty()) return null
         // A balance is never what is read, and it is what "Amount" columns most often sit beside.
         if (key.contains("balance") || key == "bal" || key.startsWith("bal") && key.length <= 6) return null
+        if (key.contains("cashback") || key.contains("reward")) return null
         if (key in directionKeys) return Role(StatementField.Direction, 0)
         if (key in debitKeys) return Role(StatementField.Debit, 0)
         if (key in creditKeys) return Role(StatementField.Credit, 0)

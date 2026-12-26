@@ -299,20 +299,6 @@ fun DiscardChangesGuard(dirty: Boolean, isEditing: Boolean, keptMessage: String,
     }
 }
 
-/** Padding every sheet body uses. */
-val SheetPadding = Modifier.padding(start = AppSpacing.xxl, end = AppSpacing.xxl, bottom = AppSpacing.xxl)
-
-/** Row of end-aligned sheet/dialog actions (Cancel, Save). */
-@Composable
-fun SheetActions(modifier: Modifier = Modifier, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
-    Row(
-        modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm, Alignment.End),
-        verticalAlignment = Alignment.CenterVertically,
-        content = content,
-    )
-}
-
 /**
  * Fades and lifts a list item into place on first composition, optionally
  * after [delayMs] so consecutive items cascade. Explains "these just arrived"

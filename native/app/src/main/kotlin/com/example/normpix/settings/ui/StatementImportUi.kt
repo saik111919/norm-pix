@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -200,7 +201,7 @@ internal class StatementImportFlows(
 
         var previous: StatementSetup? = null
         while (true) {
-            val accounts = finance.state.value.activeAccounts.filter { !it.isLoan }
+            val accounts = finance.state.value.visibleActiveAccounts.filter { !it.isLoan }
             val before = previous
             val setup = overlays.sheet<StatementSetup>(expandable = true) { dismiss ->
                 StatementSetupSheet(sheet, accounts, before, today(), onDone = dismiss)
@@ -208,7 +209,9 @@ internal class StatementImportFlows(
             previous = setup
             val account = accounts.firstOrNull { it.id == setup.accountId } ?: return
             val drafts = overlays.loading("Checking against NormPix", "Looking for what is in NormPix already.") {
-                StatementImport.prepare(setup.reading.rows, finance.state.value.categories, finance.repository)
+                withContext(Dispatchers.Default) {
+                    StatementImport.prepare(setup.reading.rows, finance.state.value.categories, finance.repository, accountId = account.id)
+                }
             } ?: return
             val choice = overlays.sheet<StatementChoice>(expandable = true) { dismiss ->
                 StatementPreviewSheet(account, drafts, setup.reading.skipped, onDone = dismiss)
@@ -294,6 +297,18 @@ private fun StatementField.hint(): String = when (this) {
 
 private const val NO_COLUMN = -1
 
+/** Keep small edits immediate. For a long statement invalidate the previous result as soon as
+ * the columns change, so Review can never import rows computed for an earlier choice. */
+@Composable
+private fun <T : Any> statementCalculation(sheet: StatementSheet, vararg keys: Any?, calculate: () -> T): T? {
+    if (sheet.body.size <= 100) return remember(sheet, *keys) { calculate() }
+    val state = remember(sheet, *keys) { mutableStateOf<T?>(null) }
+    LaunchedEffect(state) {
+        state.value = withContext(Dispatchers.Default) { calculate() }
+    }
+    return state.value
+}
+
 /** How [format] reads the first of [dates] it can, for the sheet that picks a format: "15/11/2026 is 15 Nov 2026". */
 private fun formatSample(format: StatementDateFormat, dates: List<String>, today: LocalDate): String? {
     for (text in dates) {
@@ -325,15 +340,25 @@ internal fun StatementSetupSheet(
     var positiveOverride by remember { mutableStateOf(previous?.positiveIsDebit) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val dates = remember(sheet, mapping.date) { sheet.values(mapping.date) }
-    val detection: DateDetection = remember(dates) { StatementDates.detect(dates, today) }
+    val dateColumn = mapping.date
+    val dateInfo = statementCalculation(sheet, dateColumn, today) {
+        val dates = sheet.values(dateColumn)
+        dates to StatementDates.detect(dates, today)
+    }
+    val dates = dateInfo?.first.orEmpty()
+    val detection = dateInfo?.second ?: remember { DateDetection(null, emptyList(), false, emptyList()) }
     var format by remember(detection) { mutableStateOf(previous?.format?.takeIf { it in detection.candidates } ?: detection.format) }
     val account = accounts.firstOrNull { it.id == accountId }
     val positiveIsDebit = positiveOverride ?: (account?.kind == AccountKind.Card)
     val chosen = format
-    val reading = remember(sheet, mapping, chosen, positiveIsDebit) {
-        if (chosen != null && mapping.isUsable) StatementReader.read(sheet, mapping, chosen, today, positiveIsDebit) else null
-    }
+    val columns = mapping
+    val canRead = chosen != null && columns.isUsable
+    val reading = if (chosen != null && columns.isUsable) {
+        statementCalculation(sheet, columns, chosen, today, positiveIsDebit) {
+            StatementReader.read(sheet, columns, chosen, today, positiveIsDebit)
+        }
+    } else null
+    val calculating = dateInfo == null || (canRead && reading == null)
 
     fun pick(field: StatementField) {
         scope.launch {
@@ -414,6 +439,7 @@ internal fun StatementSetupSheet(
     }
 
     val status = when {
+        calculating -> "Reading the statement…"
         mapping.date == null -> "Choose the date column"
         !mapping.isUsable -> "Choose where the amounts are"
         chosen == null && detection.ambiguous -> "Choose how the dates are written"
@@ -427,6 +453,7 @@ internal fun StatementSetupSheet(
         title = "Import a bank statement",
         subtitle = status,
         saveLabel = "Review",
+        saveEnabled = !calculating,
         onSave = ::review,
         errorText = error,
     ) {
@@ -464,6 +491,7 @@ internal fun StatementSetupSheet(
                     PickerField(
                         "Date format",
                         when {
+                            dateInfo == null -> "Reading dates…"
                             chosen != null -> chosen.label
                             detection.ambiguous -> "Choose"
                             mapping.date == null -> "Choose the date column first"
@@ -517,10 +545,11 @@ internal fun StatementPreviewSheet(
     val importable = remember(drafts) { drafts.filter { it.importable } }
     val tickedCount by remember(drafts) { derivedStateOf { importable.count { ticked[it.row.index] == true } } }
     val allTicked = tickedCount == importable.size
+    val alreadyThere = remember(drafts) { drafts.count { it.duplicate != null } }
     val summary = importSummary(
         ticked = tickedCount,
         read = drafts.size,
-        alreadyThere = drafts.count { it.duplicate != null },
+        alreadyThere = alreadyThere,
         skipped = skipped,
         unfiled = drafts.count { !it.importable },
     )

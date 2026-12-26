@@ -246,11 +246,12 @@ internal fun DebtFormSheet(person: Person, kind: DebtKind, initialAmount: Long?,
     val type = if (kind.moneyIn) TransactionType.Income else TransactionType.Expense
     val role = type.role()
 
+    val accounts = finance.visibleActiveAccounts.filter { !it.isLoan }
     var amount by remember { mutableStateOf(initialAmount?.let { minorToInputText(it, decimals) }.orEmpty()) }
     var occurredAt by remember { mutableStateOf(LocalDateTime.now().withSecond(0).withNano(0)) }
     var note by remember { mutableStateOf("") }
     var record by remember { mutableStateOf(true) }
-    var accountId by remember { mutableStateOf(finance.defaultAccount?.id ?: finance.activeAccounts.firstOrNull()?.id) }
+    var accountId by remember { mutableStateOf(finance.defaultAccount?.takeIf { !it.isLoan }?.id ?: accounts.firstOrNull()?.id) }
     var categoryId by remember { mutableStateOf(debtCategoryFor(kind, finance.categories)?.id) }
     var pickingDate by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
@@ -259,12 +260,11 @@ internal fun DebtFormSheet(person: Person, kind: DebtKind, initialAmount: Long?,
     var categoryError by remember { mutableStateOf<String?>(null) }
     var formError by remember { mutableStateOf<String?>(null) }
 
-    val initial = remember { listOf(amount, note, record, accountId, categoryId).joinToString("|") }
-    val dirty = listOf(amount, note, record, accountId, categoryId).joinToString("|") != initial
+    val initial = remember { listOf(amount, occurredAt, note, record, accountId, categoryId).joinToString("|") }
+    val dirty = listOf(amount, occurredAt, note, record, accountId, categoryId).joinToString("|") != initial
     DiscardChangesGuard(dirty = dirty, saving = saving, isEditing = false, keptMessage = "")
 
     val categories = finance.categories.filter { it.type == CategoryType.forTransaction(type) && (!it.archived || it.id == categoryId) }
-    val accounts = finance.activeAccounts
     // The amount is the first thing typed, so it opens on it - its keypad up - as a new expense does; Settle up's comes filled in, to read first.
     val amountFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { if (initialAmount == null) runCatching { amountFocus.requestFocus() } }

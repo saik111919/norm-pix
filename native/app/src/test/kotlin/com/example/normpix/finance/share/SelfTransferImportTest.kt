@@ -52,12 +52,12 @@ class SelfTransferImportTest {
         assertIs<SharedTextReading.Draft>(SharedTransactionParser.read(text, today = now.toLocalDate())).draft
 
     private fun prefillOf(text: String) =
-        runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now) }
+        runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now) }
 
     private fun prefillOf(lines: List<PictureLine>): SharedTransactionPrefill {
         val picture = PhoneReceipts.picture(lines)
         val draft = assertIs<SharedTextReading.Draft>(PaymentAppReceipts.read("", picture, CurrencySpec.INR, now.toLocalDate())).draft
-        return runBlocking { SharedTransactionImport.prefill(draft, picture.text, finance.state.value, repository, now) }
+        return runBlocking { SharedTransactionImport.prefill(draft, picture.text, finance.state.value.toImportContext(), repository, now) }
     }
 
     private val sentOut = "Rs.5000.00 debited from A/c XX1234 to A/c XX5678 on 24-10-26. IMPS Ref No 612345678901"
@@ -308,7 +308,7 @@ class SelfTransferImportTest {
         val draft = ParsedTransactionDraft(
             amount = 567_930, type = TransactionType.Expense, counterparty = "HDFC Bank Credit Card", selfTransfer = SelfTransferCue.Words,
         )
-        val prefill = runBlocking { SharedTransactionImport.prefill(draft, "Paid to HDFC Bank Credit Card", finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(draft, "Paid to HDFC Bank Credit Card", finance.state.value.toImportContext(), repository, now) }
         assertEquals(TransactionType.Transfer, prefill.type)
         assertEquals(card.id, prefill.toAccountId)
         assertTrue(prefill.note!!.startsWith("Card bill payment"))

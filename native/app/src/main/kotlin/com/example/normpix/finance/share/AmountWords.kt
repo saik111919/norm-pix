@@ -36,6 +36,7 @@ internal object AmountWords {
     private val glue = setOf("and", "only")
 
     private val vocabulary: Set<String> = numbers.keys + scales.keys + rupeeWords + paiseWords + glue
+    private val longestWord = vocabulary.maxOf { it.length }
 
     /** The words a fuzzy match may land on: not the short ones, which sit one letter from half the language. */
     private val fuzzyTargets: List<String> = (numbers.keys + scales.keys + setOf("rupees", "rupee", "paise", "paisa")).filter { it.length >= 4 }
@@ -52,22 +53,31 @@ internal object AmountWords {
      * line - or first run of up to three lines, for an amount that wraps - that is an amount in words and nothing else.
      */
     fun find(lines: List<String>, decimals: Int = 2): Long? {
-        for (start in lines.indices) {
-            if (lines[start].any { it.isDigit() } || words(lines[start]) == null) continue
+        var start = 0
+        while (start < lines.size) {
+            val first = words(lines[start])
+            if (first == null) {
+                start++
+                continue
+            }
             // The run of lines that are all words from here, then the longest of it that reads as an amount: "Rupees One Lakh
             // Twenty Five Thousand" is an amount on its own, but not the whole of it when "Five Hundred Only" follows.
-            var end = start + 1
-            while (end < lines.size && end - start < MAX_LINES && lines[end].none { it.isDigit() } && words(lines[end]) != null) end++
-            for (stop in end downTo start + 1) {
-                parse(lines.subList(start, stop).joinToString(" "), decimals)?.let { return it }
+            val tokens = first.toMutableList()
+            var amount = parse(tokens, decimals)
+            for (next in start + 1 until minOf(lines.size, start + MAX_LINES)) {
+                tokens += words(lines[next]) ?: break
+                parse(tokens, decimals)?.let { amount = it }
             }
+            if (amount != null) return amount
+            start++
         }
         return null
     }
 
     /** [text] as an amount in words, in minor units, or null when it is not one. */
-    fun parse(text: String, decimals: Int = 2): Long? {
-        val tokens = words(text) ?: return null
+    fun parse(text: String, decimals: Int = 2): Long? = words(text)?.let { parse(it, decimals) }
+
+    private fun parse(tokens: List<String>, decimals: Int): Long? {
         if (tokens.none { it in numbers || it in scales }) return null
         if (tokens.none { it in rupeeWords || it in paiseWords || it == "only" }) return null
 
@@ -99,6 +109,7 @@ internal object AmountWords {
 
     /** [text] as the vocabulary words it is made of, or null when any word on it isn't one (or can't be put right to one). */
     private fun words(text: String): List<String>? {
+        if (text.any(Char::isDigit)) return null
         val raw = text.lowercase().split(notLetters).filter { it.isNotEmpty() }
         if (raw.isEmpty()) return null
         val out = mutableListOf<String>()
@@ -108,6 +119,8 @@ internal object AmountWords {
 
     /** The vocabulary word(s) [token] stands for: itself, a run-together pair or more, or the one word nearest to it. */
     private fun resolve(token: String): List<String>? {
+        // An OCR run longer than a whole amount in words is noise. Bound the segmentation work on shared input.
+        if (token.length > 96) return null
         if (token in vocabulary) return listOf(token)
         if (token.length >= 6) segment(token)?.let { return it }
         if (token.length >= 4) nearest(token)?.let { return listOf(it) }
@@ -119,10 +132,10 @@ internal object AmountWords {
         val best = arrayOfNulls<List<String>>(token.length + 1)
         best[0] = emptyList()
         for (end in 1..token.length) {
-            for (start in 0 until end) {
+            for (start in maxOf(0, end - longestWord)..end - 3) {
                 val before = best[start] ?: continue
                 val word = token.substring(start, end)
-                if (word.length < 3 || word !in vocabulary) continue
+                if (word !in vocabulary) continue
                 val candidate = before + word
                 if (best[end] == null || candidate.size < best[end]!!.size) best[end] = candidate
             }
@@ -133,23 +146,34 @@ internal object AmountWords {
     /** The only [fuzzyTargets] word within a letter (two, for a long word) of [token] - a swapped pair counts as one - or null. */
     private fun nearest(token: String): String? {
         val limit = if (token.length >= 8) 2 else 1
-        val near = fuzzyTargets.filter { kotlin.math.abs(it.length - token.length) <= limit && distance(it, token) <= limit }
-        return near.singleOrNull()
+        return fuzzyTargets.singleOrNull {
+            kotlin.math.abs(it.length - token.length) <= limit && distance(it, token, limit) <= limit
+        }
     }
 
     /** Edit distance between [a] and [b] where swapping two neighbouring letters is one edit. */
-    private fun distance(a: String, b: String): Int {
-        val d = Array(a.length + 1) { IntArray(b.length + 1) }
-        for (i in 0..a.length) d[i][0] = i
-        for (j in 0..b.length) d[0][j] = j
+    private fun distance(a: String, b: String, limit: Int): Int {
+        // Only two previous rows are needed, including the one for a transposition.
+        val width = b.length + 1
+        val d = IntArray(3 * width)
+        for (j in 0..b.length) d[j] = j
         for (i in 1..a.length) {
+            val row = i % 3 * width
+            val previous = (i - 1) % 3 * width
+            d[row] = i
+            var best = i
             for (j in 1..b.length) {
                 val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
-                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) d[i][j] = minOf(d[i][j], d[i - 2][j - 2] + 1)
+                var value = minOf(d[previous + j] + 1, d[row + j - 1] + 1, d[previous + j - 1] + cost)
+                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                    value = minOf(value, d[(i - 2) % 3 * width + j - 2] + 1)
+                }
+                d[row + j] = value
+                best = minOf(best, value)
             }
+            if (best > limit) return best
         }
-        return d[a.length][b.length]
+        return d[a.length % 3 * width + b.length]
     }
 
     /** The whole number [tokens] say, in units: "one lakh twenty five thousand" is 125000. Null when they say none. */
@@ -170,11 +194,13 @@ internal object AmountWords {
                     seen = true
                 }
                 scale != null -> {
+                    if (current > MAX_RUPEES / scale) return null
                     total += (if (current == 0L) 1L else current) * scale
                     current = 0L
                     seen = true
                 }
             }
+            if (total + current > MAX_RUPEES) return null
         }
         return if (seen) total + current else null
     }

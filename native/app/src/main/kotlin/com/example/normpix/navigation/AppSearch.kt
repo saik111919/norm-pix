@@ -73,6 +73,10 @@ import com.example.normpix.ui.theme.AppLayout
 import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.wallet.CardKind
 import com.example.normpix.wallet.StoredCard
+import com.example.normpix.wallet.passes.PassesState
+import com.example.normpix.wallet.passes.icon
+import com.example.normpix.wallet.vault.IdentitiesState
+import com.example.normpix.wallet.vault.icon
 import kotlinx.coroutines.delay
 
 private const val MAX_TRANSACTIONS = 8
@@ -116,11 +120,24 @@ fun AppSearchPage() {
         if (debounced.isEmpty()) emptyList() else transactions(TransactionQuery(text = debounced), limit = MAX_TRANSACTIONS).items
     }
     // Card list read once per visit, never while the wallet is locked, and not at all while NormPix isn't storing cards.
+    val lockVersion by container.lock.version.collectAsState()
+    @Suppress("UNUSED_EXPRESSION")
+    lockVersion
     val walletLocked = container.lock.isWalletLocked(prefs)
     val storingCards = prefs.walletCardsEnabled
     val cards by produceState(emptyList<StoredCard>(), walletLocked, storingCards) {
         value = if (walletLocked || !storingCards) emptyList() else runCatching { container.vault.loadCards() }.getOrDefault(emptyList())
     }
+    val passesState by container.passes.state.collectAsState()
+    val identitiesState by container.identities.state.collectAsState()
+    LaunchedEffect(walletLocked, container.passes, container.identities) {
+        if (!walletLocked) {
+            if (container.passes.state.value is PassesState.Loading) container.passes.load()
+            if (container.identities.state.value is IdentitiesState.Loading) container.identities.load()
+        }
+    }
+    val passes = if (walletLocked) emptyList() else (passesState as? PassesState.Ready)?.passes.orEmpty()
+    val identities = if (walletLocked) emptyList() else (identitiesState as? IdentitiesState.Ready)?.identities.orEmpty()
 
     val lower = debounced.lowercase()
     val matchedTransactions: List<FinanceTransaction> = (transactions as? AsyncValue.Data)?.value.orEmpty()
@@ -128,7 +145,7 @@ fun AppSearchPage() {
     val accounts = if (lower.isEmpty()) {
         emptyList()
     } else {
-        finance.accounts.filter { it.name.lowercase().contains(lower) || finance.catalog.byKey(it.bankKey)?.name?.lowercase()?.contains(lower) == true }
+        finance.visibleAccounts.filter { it.name.lowercase().contains(lower) || finance.catalog.byKey(it.bankKey)?.name?.lowercase()?.contains(lower) == true }
     }
     val people = if (lower.isEmpty()) emptyList() else finance.people.filter { it.name.lowercase().contains(lower) }
     val matchedCards = if (lower.isEmpty()) {
@@ -136,9 +153,31 @@ fun AppSearchPage() {
     } else {
         cards.filter { it.bankName.lowercase().contains(lower) || (debounced.length >= 3 && it.last4.contains(debounced)) }
     }
+    // Privacy-safe matching: passes match only by name and kind; identities match only by title, kind, and issuer (never numbers or PINs).
+    val matchedPasses = if (lower.isEmpty()) {
+        emptyList()
+    } else {
+        passes.filter { it.name.lowercase().contains(lower) || it.kind.label.lowercase().contains(lower) }
+    }
+    val matchedIdentities = if (lower.isEmpty()) {
+        emptyList()
+    } else {
+        identities.filter {
+            it.title.lowercase().contains(lower) ||
+                it.kind.label.lowercase().contains(lower) ||
+                it.issuer.lowercase().contains(lower)
+        }
+    }
     val reminders = if (lower.isEmpty()) emptyList() else remindersState.reminders.filter { it.title.lowercase().contains(lower) }.take(MAX_REMINDERS)
     val settings = SettingsCatalog.search(debounced, cardsEnabled = storingCards)
-    val nothing = matchedTransactions.isEmpty() && accounts.isEmpty() && people.isEmpty() && matchedCards.isEmpty() && reminders.isEmpty() && settings.isEmpty()
+    val nothing = matchedTransactions.isEmpty() &&
+        accounts.isEmpty() &&
+        people.isEmpty() &&
+        matchedCards.isEmpty() &&
+        matchedPasses.isEmpty() &&
+        matchedIdentities.isEmpty() &&
+        reminders.isEmpty() &&
+        settings.isEmpty()
 
     androidx.compose.material3.Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
       Box(contentAlignment = Alignment.TopCenter) {
@@ -236,6 +275,32 @@ fun AppSearchPage() {
                                                 supporting = if (card.kind == CardKind.Credit) "Credit card" else "Debit card",
                                                 leading = { LeadingIcon(Icons.Outlined.CreditCard) },
                                                 onClick = { navigator.go(AppDestination.Wallet) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (matchedPasses.isNotEmpty() || matchedIdentities.isNotEmpty()) {
+                            item(key = "passes-and-ids") {
+                                ListSection(title = "Passes & IDs") {
+                                    for (pass in matchedPasses) {
+                                        item {
+                                            ListRow(
+                                                headline = pass.name,
+                                                supporting = pass.kind.label,
+                                                leading = { LeadingIcon(pass.kind.icon) },
+                                                onClick = { navigator.openWalletPasses() },
+                                            )
+                                        }
+                                    }
+                                    for (identity in matchedIdentities) {
+                                        item {
+                                            ListRow(
+                                                headline = identity.title,
+                                                supporting = identity.kind.label,
+                                                leading = { LeadingIcon(identity.kind.icon) },
+                                                onClick = { navigator.openWalletPasses() },
                                             )
                                         }
                                     }

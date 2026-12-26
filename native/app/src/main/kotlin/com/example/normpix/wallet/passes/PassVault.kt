@@ -1,10 +1,9 @@
 package com.example.normpix.wallet.passes
 
-import com.example.normpix.wallet.KeystoreKeyProvider
-import com.example.normpix.wallet.VaultKeyProvider
+import com.example.normpix.storage.KeystoreKeyProvider
+import com.example.normpix.storage.SealedFile
+import com.example.normpix.storage.VaultKeyProvider
 import java.io.File
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,28 +23,29 @@ interface PassVault {
 
     /** Replaces the stored passes. */
     suspend fun save(passes: List<StoredPass>)
+
+    /** Erases every stored pass without reading any. */
+    suspend fun clear() {
+        save(emptyList())
+    }
 }
 
 /**
- * Passes as one AES-256-GCM encrypted file of their own, beside the card vault and made the same way - `[12-byte IV][ciphertext + 16-byte
- * tag]` of a JSON list, under the card vault's Keystore key, written to a temporary file and renamed into place so a crash mid-write
- * never leaves half a vault. A file of its own so the card vault's file and its format stay exactly as they were.
+ * Passes as one AES-256-GCM encrypted file of their own, backed by [SealedFile] (atomic `.tmp` + `fd.sync()` + rename,
+ * v1 `"pass_vault"` AAD domain separation with seamless v0 legacy read).
  */
 class FilePassVault(
     private val file: File,
     private val keys: VaultKeyProvider = KeystoreKeyProvider(),
 ) : PassVault {
     private val lock = Mutex()
+    private val store = SealedFile(file, keys, purpose = PURPOSE)
 
     override suspend fun load(): List<StoredPass> = withContext(Dispatchers.IO) {
         lock.withLock {
-            if (!file.exists() || file.length() == 0L) return@withLock emptyList()
+            if (!store.exists) return@withLock emptyList()
             try {
-                val raw = file.readBytes()
-                require(raw.size > IV_BYTES + TAG_BYTES) { "pass vault file too short" }
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.DECRYPT_MODE, keys.key(), GCMParameterSpec(TAG_BYTES * 8, raw, 0, IV_BYTES))
-                val clear = cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES)
+                val clear = store.open() ?: return@withLock emptyList()
                 try {
                     (Json.parseToJsonElement(clear.toString(Charsets.UTF_8)) as JsonArray).map { StoredPass.fromJson(it as JsonObject) }
                 } finally {
@@ -61,15 +61,10 @@ class FilePassVault(
         lock.withLock {
             try {
                 val clear = Json.encodeToString(JsonElement.serializer(), JsonArray(passes.map { it.toJson() })).toByteArray(Charsets.UTF_8)
-                val cipher = Cipher.getInstance(TRANSFORMATION)
-                cipher.init(Cipher.ENCRYPT_MODE, keys.key())
-                val sealed = cipher.iv + cipher.doFinal(clear)
-                clear.fill(0)
-                val temp = File(file.parentFile, file.name + ".tmp")
-                temp.writeBytes(sealed)
-                if (!temp.renameTo(file)) {
-                    file.delete()
-                    check(temp.renameTo(file)) { "could not replace the pass vault file" }
+                try {
+                    store.seal(clear)
+                } finally {
+                    clear.fill(0)
                 }
             } catch (e: Exception) {
                 throw PassVaultException("Your loyalty and gift cards couldn't be saved.", e)
@@ -77,10 +72,18 @@ class FilePassVault(
         }
     }
 
+    override suspend fun clear() = withContext(Dispatchers.IO) {
+        lock.withLock {
+            try {
+                check(store.delete()) { "could not delete the pass vault file" }
+            } catch (e: Exception) {
+                throw PassVaultException("Your loyalty and gift cards couldn't be erased.", e)
+            }
+        }
+    }
+
     private companion object {
-        const val TRANSFORMATION = "AES/GCM/NoPadding"
-        const val IV_BYTES = 12
-        const val TAG_BYTES = 16
+        const val PURPOSE = "pass_vault"
     }
 }
 

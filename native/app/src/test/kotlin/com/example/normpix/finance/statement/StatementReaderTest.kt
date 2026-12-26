@@ -57,6 +57,22 @@ class StatementReaderTest {
     }
 
     @Test
+    fun channelColumnAndRepeatedHeaderCannotHideDebitMarkers() {
+        val reading = read(
+            """
+            Date,Description,Amount,Type,Dr/Cr
+            13/10/2026,Cafe,90,UPI,Dr
+            Date,Description,Amount,Type,Dr/Cr
+            14/10/2026,Cashback,10,UPI,Cr
+            15/10/2026,Conflict,100 Dr,NEFT,Cr
+            16/10/2026,Unreadable,100,UPI,?
+            """.trimIndent(),
+        )
+        assertEquals(listOf(TransactionType.Expense, TransactionType.Income), reading.rows.map { it.type })
+        assertEquals(3, reading.skipped)
+    }
+
+    @Test
     fun `a single amount with a Dr Cr column`() {
         val reading = read(StatementFixtures.withAmountAndMarker)
         assertEquals(listOf(TransactionType.Expense, TransactionType.Income), reading.rows.map { it.type })
