@@ -7,6 +7,13 @@ import kotlin.test.assertNull
 /** The amount a receipt prints in words ("Rupees Seventy Four Only"), read as a number. */
 class AmountWordsTest {
     @Test
+    fun longOcrRunsAndRepeatedScalesCannotOverflowIntoPayments() {
+        assertNull(AmountWords.parse("Rupees " + "one".repeat(1200)))
+        assertNull(AmountWords.parse("Rupees one " + "hundred ".repeat(30)))
+        assertNull(AmountWords.parse("Rupees 20 Five Only"))
+    }
+
+    @Test
     fun `rupees in words are read as an amount in paise`() {
         assertEquals(7_400L, AmountWords.parse("Rupees Seventy Four Only"))
         assertEquals(7_400L, AmountWords.parse("Seventy Four Rupees Only"))

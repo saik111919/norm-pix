@@ -245,9 +245,21 @@ fun rememberEasedBlur(share: () -> Float): () -> Float {
  * beyond this element's bounds - [TileMode.Clamp] for the full-screen page, [TileMode.Decal] (nothing there) for content
  * floating on a sheet.
  */
-fun Modifier.blurredBy(share: () -> Float, edges: TileMode = TileMode.Clamp): Modifier = graphicsLayer {
-    val radius = backdropBlurRadius(share(), AppFrostedTokens.blurRadius.toPx())
-    renderEffect = if (radius >= 1f) BlurEffect(radius, radius, edges) else null
+fun Modifier.blurredBy(share: () -> Float, edges: TileMode = TileMode.Clamp): Modifier {
+    var cachedRadius = Float.NaN
+    var cachedEffect: BlurEffect? = null
+    return graphicsLayer {
+        val radius = backdropBlurRadius(share(), AppFrostedTokens.blurRadius.toPx())
+        if (radius < 1f) {
+            renderEffect = null
+        } else {
+            if (radius != cachedRadius) {
+                cachedRadius = radius
+                cachedEffect = BlurEffect(radius, radius, edges)
+            }
+            renderEffect = cachedEffect
+        }
+    }
 }
 
 /**

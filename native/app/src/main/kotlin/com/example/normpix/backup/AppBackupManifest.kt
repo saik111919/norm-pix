@@ -27,6 +27,9 @@ enum class BackupPart(val key: String) {
 
     /** The saved cards, locked with a password. */
     Cards("cards"),
+
+    /** Encrypted identity card photos and scanned PDF pages (`app/vault.locked`), locked with a password. */
+    Vault("vault"),
 }
 
 /**
@@ -39,7 +42,7 @@ class AppBackupManifest(
     /** When it was made, as written (local time, no zone); null if the file doesn't say. */
     val exportedAt: String?,
     val contents: List<String>,
-    val version: Int = VERSION,
+    val version: Int = LEGACY_VERSION,
 ) {
     fun encode(): String {
         val root = buildJsonObject {
@@ -66,8 +69,11 @@ class AppBackupManifest(
     companion object {
         const val FORMAT = "normpix-app-backup"
 
-        /** The version of the app backup format this NormPix writes and reads. */
-        const val VERSION = 1
+        /** The v1 format emitted when no encrypted vault media (`app/vault.locked`) is present. */
+        const val LEGACY_VERSION = 1
+
+        /** The newest app backup format version this NormPix writes (when `app/vault.locked` is present) and reads. */
+        const val VERSION = 2
 
         private val pretty = Json { prettyPrint = true }
 
@@ -77,6 +83,7 @@ class AppBackupManifest(
             if (string("format") != FORMAT) return Read.Invalid
             val version = (root["version"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return Read.Invalid
             if (version > VERSION) return Read.Newer
+            if (version < LEGACY_VERSION) return Read.Invalid
             val contents = (root["contents"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
                 .orEmpty()

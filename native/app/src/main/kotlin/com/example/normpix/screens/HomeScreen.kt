@@ -45,24 +45,17 @@ import com.example.normpix.finance.domain.MoneyFormatter
 import com.example.normpix.navigation.AmountsVisibilityButton
 import com.example.normpix.ui.theme.resolve
 import com.example.normpix.finance.data.FinanceRepository
-import com.example.normpix.finance.data.TransactionQuery
 import com.example.normpix.finance.domain.BudgetHealth
 import com.example.normpix.finance.domain.BudgetOverview
 import com.example.normpix.finance.domain.BudgetStatus
 import com.example.normpix.finance.domain.CategoryTotal
-import com.example.normpix.finance.domain.parentMap
-import com.example.normpix.finance.domain.rollUpToParents
 import com.example.normpix.finance.domain.FinanceTransaction
 import com.example.normpix.finance.domain.MonthKey
 import com.example.normpix.finance.domain.PeriodSummary
 import com.example.normpix.finance.domain.RecurringRule
 import com.example.normpix.finance.domain.TransactionType
-import com.example.normpix.finance.domain.comparisonRange
 import com.example.normpix.finance.domain.relativeChange
-import com.example.normpix.finance.domain.settledBy
-import com.example.normpix.finance.domain.settledCutoff
 import com.example.normpix.finance.domain.shareOf
-import com.example.normpix.finance.domain.upcomingOccurrences
 import com.example.normpix.finance.ui.AsyncValue
 import com.example.normpix.finance.ui.heroWeatherFor
 import com.example.normpix.finance.ui.CategoryAvatar
@@ -99,7 +92,9 @@ import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.navigation.LocalNavigator
 import com.example.normpix.navigation.PlanSection
 import com.example.normpix.reminders.LocalReminders
+import com.example.normpix.settings.AppPrefsState
 import com.example.normpix.settings.TopSpendingLayout
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.reminders.Reminder
 import com.example.normpix.reminders.ReminderLinkKind
 import com.example.normpix.reminders.icon
@@ -119,6 +114,7 @@ import com.example.normpix.ui.components.SnackbarKind
 import com.example.normpix.ui.components.StackButton
 import com.example.normpix.ui.components.rememberDeckStackState
 import com.example.normpix.ui.theme.AppLayout
+import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.wallet.CardStack
 import com.example.normpix.wallet.CardsState
@@ -170,32 +166,16 @@ private class HomeData(
 ) {
     companion object {
         suspend fun load(repo: FinanceRepository): HomeData {
-            val now = LocalDateTime.now()
-            val month = MonthKey.of(now)
-            // As of today: an entry dated ahead is upcoming, and counts on its own day (see settledCutoff).
-            val asOf = settledCutoff(now)
-            val soFar = month.range.settledBy(asOf)
-            val horizon = now.plusDays(COMING_UP_DAYS)
-            // The biggest are per top-level category: a sub-category's spending counts toward its parent.
-            val parents = repo.categories().parentMap()
-            val compare = comparisonRange(month, now.toLocalDate())
-            val upcoming = repo.recurringRules()
-                .filter { it.active && !it.isFinished }
-                .flatMap { rule -> upcomingOccurrences(rule, 8).filter { !it.isAfter(horizon) }.map { it to rule } }
-                .sortedBy { it.first }
+            val snap = repo.loadHomeSnapshot(LocalDateTime.now(), COMING_UP_DAYS, TOP_SPENDING)
             return HomeData(
-                month = month,
-                summary = repo.summary(soFar),
-                previous = repo.summary(compare),
-                // What was spent most recently: today's first, not an entry dated ahead of it (Activity lists those as upcoming).
-                recent = repo.transactions(TransactionQuery(before = asOf), limit = 5).items,
-                topSpending = rollUpToParents(repo.categoryTotals(soFar, TransactionType.Expense), parents).take(TOP_SPENDING),
-                // The same days of last month as the total above (all of it once this month is over): a month still going is
-                // never set against the whole of the one before, which would make every category look down.
-                previousSpending = rollUpToParents(repo.categoryTotals(compare, TransactionType.Expense), parents)
-                    .associate { it.categoryId to it.amount },
-                budgets = repo.budgetOverview(month, asOf = asOf),
-                upcoming = upcoming,
+                month = snap.month,
+                summary = snap.summary,
+                previous = snap.previous,
+                recent = snap.recent,
+                topSpending = snap.topSpending,
+                previousSpending = snap.previousSpending,
+                budgets = snap.budgets,
+                upcoming = snap.upcoming,
             )
         }
     }
@@ -282,9 +262,9 @@ fun HomeScreen(listState: LazyListState = rememberLazyListState()) {
 @Composable
 private fun rememberHomeCards(): List<StoredCard> {
     val container = LocalAppContainer.current
-    val prefs by container.preferences.state.collectAsState()
+    val walletCardsEnabled by container.preferences.collectPreference(AppPrefsState::walletCardsEnabled)
     val cardsState by container.cards.state.collectAsState()
-    return if (prefs.walletCardsEnabled) (cardsState as? CardsState.Ready)?.cards.orEmpty() else emptyList()
+    return if (walletCardsEnabled) (cardsState as? CardsState.Ready)?.cards.orEmpty() else emptyList()
 }
 
 /**
@@ -423,8 +403,8 @@ internal fun BudgetTile(slot: HeroSlot, status: BudgetStatus, money: MoneyFormat
 }
 
 /** Connected pair (large outside, small where they meet): Add income is the main action, Transfer its companion. */
-private val QuickStartShape = RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp, topEnd = 8.dp, bottomEnd = 8.dp)
-private val QuickEndShape = RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp, topEnd = 28.dp, bottomEnd = 28.dp)
+private val QuickStartShape = RoundedCornerShape(topStart = AppRadius.xxl, bottomStart = AppRadius.xxl, topEnd = AppRadius.sm, bottomEnd = AppRadius.sm)
+private val QuickEndShape = RoundedCornerShape(topStart = AppRadius.sm, bottomStart = AppRadius.sm, topEnd = AppRadius.xxl, bottomEnd = AppRadius.xxl)
 
 /** Income and transfer shortcuts (the floating button adds expenses). */
 @Composable
@@ -509,7 +489,7 @@ internal fun TopSpendingStack(spends: List<CategorySpend>, onSeeAll: () -> Unit)
     val navigator = LocalNavigator.current
     val scope = rememberCoroutineScope()
     val deck = rememberDeckStackState()
-    val layout = LocalAppContainer.current.preferences.state.collectAsState().value.topSpendingLayout
+    val layout by LocalAppContainer.current.preferences.collectPreference(AppPrefsState::topSpendingLayout)
     val open: (CategorySpend) -> Unit = { spend ->
         scope.launch {
             // The sheet sits above the navigation graph: it closes, and this does the navigating.

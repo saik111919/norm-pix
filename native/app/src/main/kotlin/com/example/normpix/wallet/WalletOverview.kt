@@ -64,6 +64,7 @@ fun WalletOverview(
     spoken: String,
     note: String?,
     modifier: Modifier = Modifier,
+    emiNote: String? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val shape = AppRadius.rXxl
@@ -98,6 +99,10 @@ fun WalletOverview(
                 FigureTile(Icons.Outlined.AccountBalanceWallet, "In accounts", held, Modifier.weight(1f))
                 if (owed != null) FigureTile(Icons.Outlined.CreditScore, "You owe", owed, Modifier.weight(1f), tone = scheme.error)
             }
+        }
+        if (emiNote != null) {
+            Spacer(Modifier.height(AppSpacing.sm))
+            Text(emiNote, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         }
         if (note != null) {
             Spacer(Modifier.height(AppSpacing.md))

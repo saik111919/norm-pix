@@ -5,47 +5,30 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AccountBalanceWallet
-import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Nfc
-import com.example.normpix.ui.components.Icon
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.example.normpix.AppContainer
-import com.example.normpix.availability.ScheduledFeature
 import com.example.normpix.finance.ui.FinanceActions
 import com.example.normpix.finance.ui.rememberFinanceActions
 import com.example.normpix.navigation.AppNavigator
 import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.navigation.LocalNavigator
 import com.example.normpix.navigation.SettingsPage
+import com.example.normpix.reminders.ReminderNotifications
 import com.example.normpix.ui.components.AppHaptics
 import com.example.normpix.ui.components.AppOverlays
 import com.example.normpix.ui.components.AppSnackbars
-import com.example.normpix.reminders.ReminderNotifications
 import com.example.normpix.ui.components.LocalAppScope
 import com.example.normpix.ui.components.LocalOverlays
 import com.example.normpix.ui.components.LocalPermissions
 import com.example.normpix.ui.components.LocalSnackbars
 import com.example.normpix.ui.components.PermissionRequester
-import com.example.normpix.ui.components.SheetHeader
 import com.example.normpix.ui.components.SnackbarKind
 import com.example.normpix.ui.components.rememberAppHaptics
-import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.wallet.clipboard.CardCopySheet
 import com.example.normpix.wallet.clipboard.CardField
 import com.example.normpix.wallet.clipboard.copiedMessage
@@ -55,7 +38,6 @@ import com.example.normpix.wallet.nfc.NfcExchangeSheet
 import com.example.normpix.wallet.nfc.PaymentCardInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
-import java.time.LocalDateTime
 
 /**
  * Wallet flows (sheet/dialog -> shared card list -> feedback), used by the
@@ -78,14 +60,6 @@ class CardFlows(
 
     /** Whether cards are being stored at all (Settings > Wallet & Cards > Store cards); no way to add one is offered otherwise. */
     private val storing get() = container.preferences.state.value.walletCardsEnabled
-
-    /** Whether the NFC card exchange is offered right now: the phone's NFC is on, and so is the app's own switch for it. */
-    private val exchangeOffered
-        get() = nfcExchangeOffered(
-            container.nfc.availability(),
-            container.preferences.state.value.availabilityOf(ScheduledFeature.NfcExchange),
-            LocalDateTime.now(),
-        )
 
     private fun saySettingsKeepNoCards() {
         snackbars.show("NormPix isn't storing cards. Turn on Store cards in Settings > Wallet & Cards to add one.", SnackbarKind.Warning)
@@ -253,54 +227,6 @@ class CardFlows(
 
     /** The exchange sheet's way of saying "continue in the add-card form". */
     private class ManualEntry(val tapped: PaymentCardInfo?, val openSchedule: Boolean = false)
-
-    /**
-     * Tapping the Wallet tab's FAB offers both "Add card" (the primary task)
-     * and "New account" (the finance tab's companion task), so the user doesn't
-     * have to switch tabs just to add a bank account. Also supports NFC Inlet.
-     */
-    fun openAddMenu() {
-        val offerExchange = exchangeOffered
-        scope.launch {
-            val choice = overlays.sheet<String> { dismiss ->
-                Column(Modifier.padding(AppSpacing.page).padding(bottom = AppSpacing.lg)) {
-                    SheetHeader(title = "Add to wallet")
-                    Spacer(Modifier.height(AppSpacing.sm))
-                    if (storing) {
-                        ListItem(
-                            modifier = Modifier.clickable { dismiss("card") },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            leadingContent = { Icon(Icons.Outlined.CreditCard, contentDescription = null) },
-                            headlineContent = { Text("Payment card") },
-                            supportingContent = { Text("Add debit or credit card to device vault") },
-                        )
-                    }
-                    ListItem(
-                        modifier = Modifier.clickable { dismiss("account") },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        leadingContent = { Icon(Icons.Outlined.AccountBalanceWallet, contentDescription = null) },
-                        headlineContent = { Text("Bank account or cash") },
-                        supportingContent = { Text("Track a bank balance or cash on hand") },
-                    )
-                    if (storing && offerExchange) {
-                        ListItem(
-                            modifier = Modifier.clickable { dismiss("nfc_inlet") },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            leadingContent = { Icon(Icons.Outlined.Nfc, contentDescription = null) },
-                            headlineContent = { Text("Tap to add (NFC)") },
-                            supportingContent = { Text("Tap a phone sharing a card from NormPix, or your contactless card") },
-                        )
-                    }
-                    Spacer(Modifier.height(AppSpacing.sm))
-                }
-            }
-            when (choice) {
-                "account" -> finance.addAccount()
-                "card" -> addCard()
-                "nfc_inlet" -> openNfcExchange(ExchangeTab.Inlet)
-            }
-        }
-    }
 }
 
 @Composable

@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -22,9 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
@@ -40,6 +37,12 @@ import com.example.normpix.settings.CardDesign
 import com.example.normpix.ui.components.AppLinearProgress
 import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
+import com.example.normpix.wallet.BannerBottomLeftShape
+import com.example.normpix.wallet.BannerBottomRightShape
+import com.example.normpix.wallet.BannerBottomShape
+import com.example.normpix.wallet.BannerSeam
+import com.example.normpix.wallet.BannerTopShape
+import com.example.normpix.wallet.drawConcentricRings
 import com.example.normpix.wallet.quietTone
 import com.example.normpix.wallet.readableOnTone
 
@@ -53,16 +56,6 @@ import com.example.normpix.wallet.readableOnTone
  * one) is the same size whichever design is chosen. [compact] is the carousel's print: who it is and what it came to, nothing the
  * panel under the carousel says again.
  */
-
-// As the bank cards' Banner: a card is clipped at AppRadius.lg by everything around it, so the outer corners are that; the corners
-// where two panels meet are small.
-private val BannerOuter = AppRadius.lg
-private val BannerInner = AppRadius.xs
-private val BannerSeam = 3.dp
-private val BannerTop = RoundedCornerShape(topStart = BannerOuter, topEnd = BannerOuter, bottomStart = BannerInner, bottomEnd = BannerInner)
-private val BannerBottomStart = RoundedCornerShape(topStart = BannerInner, topEnd = BannerInner, bottomStart = BannerOuter, bottomEnd = BannerInner)
-private val BannerBottomEnd = RoundedCornerShape(topStart = BannerInner, topEnd = BannerInner, bottomStart = BannerInner, bottomEnd = BannerOuter)
-private val BannerBottom = RoundedCornerShape(topStart = BannerInner, topEnd = BannerInner, bottomStart = BannerOuter, bottomEnd = BannerOuter)
 
 /** A category's card in [design]: [compact] for the carousel's, else the stack's. */
 @Composable
@@ -90,12 +83,12 @@ internal fun SpendCardPlate(design: CardDesign, category: Category?) {
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(SPEND_ASPECT)
-                .clip(BannerTop)
+                .clip(BannerTopShape)
                 .background(tone.container)
                 .drawConcentricRings(rings)
                 .drawWithContent {
                     drawContent()
-                    drawOutline(BannerTop.createOutline(size, layoutDirection, this), edge, style = Stroke(1.dp.toPx()))
+                    drawOutline(BannerTopShape.createOutline(size, layoutDirection, this), edge, style = Stroke(1.dp.toPx()))
                 },
         )
         CardDesign.Ledger -> Box(
@@ -124,17 +117,6 @@ internal fun SpendCardPlate(design: CardDesign, category: Category?) {
     }
 }
 
-/** Three faint rings in the top right corner of a flat face: the quiet mark the bank cards' Banner and Tinted have. */
-private fun Modifier.drawConcentricRings(ink: Color): Modifier = drawBehind {
-    val ringInk = ink.copy(alpha = 0.07f)
-    val stroke = Stroke(1.dp.toPx())
-    val center = Offset(size.width * 0.90f, size.height * 0.16f)
-    val r = size.height * 0.28f
-    drawCircle(ringInk, radius = r * 0.5f, center = center, style = stroke)
-    drawCircle(ringInk, radius = r * 0.85f, center = center, style = stroke)
-    drawCircle(ringInk, radius = r * 1.25f, center = center, style = stroke)
-}
-
 // ================================================================================================
 // Banner: a wide top panel and two small ones under it
 // ================================================================================================
@@ -150,14 +132,14 @@ private fun SpendFaceBanner(spend: CategorySpend, compact: Boolean) {
     val lowerQuiet = quietTone(ink, lower)
     Column(Modifier.fillMaxWidth().aspectRatio(SPEND_ASPECT), verticalArrangement = Arrangement.spacedBy(BannerSeam)) {
         if (compact) {
-            SpendPanel(BannerTop, tone.container, ink, Modifier.fillMaxWidth().weight(0.8f)) {
+            SpendPanel(BannerTopShape, tone.container, ink, Modifier.fillMaxWidth().weight(0.8f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SpendAvatar(spend.category, tone)
                     Spacer(Modifier.width(AppSpacing.md))
                     Text(spend.name, style = type.titleMedium, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            SpendPanel(BannerBottom, lower, ink, Modifier.fillMaxWidth().weight(1.1f)) {
+            SpendPanel(BannerBottomShape, lower, ink, Modifier.fillMaxWidth().weight(1.1f)) {
                 Column {
                     Text(
                         "SPENT IN ${monthLabel(spend.month).uppercase()}",
@@ -170,7 +152,7 @@ private fun SpendFaceBanner(spend: CategorySpend, compact: Boolean) {
                 }
             }
         } else {
-            SpendPanel(BannerTop, tone.container, ink, Modifier.fillMaxWidth().weight(1.25f)) {
+            SpendPanel(BannerTopShape, tone.container, ink, Modifier.fillMaxWidth().weight(1.25f)) {
                 Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceBetween) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SpendAvatar(spend.category, tone)
@@ -182,7 +164,7 @@ private fun SpendFaceBanner(spend: CategorySpend, compact: Boolean) {
                 }
             }
             Row(Modifier.fillMaxWidth().weight(0.75f), horizontalArrangement = Arrangement.spacedBy(BannerSeam)) {
-                SpendPanel(BannerBottomStart, lower, ink, Modifier.weight(1f).fillMaxSize()) {
+                SpendPanel(BannerBottomLeftShape, lower, ink, Modifier.weight(1f).fillMaxSize()) {
                     Column {
                         Text("TRANSACTIONS", style = type.labelSmall, color = lowerQuiet, maxLines = 1)
                         Text(
@@ -193,7 +175,7 @@ private fun SpendFaceBanner(spend: CategorySpend, compact: Boolean) {
                         )
                     }
                 }
-                SpendPanel(BannerBottomEnd, lower, ink, Modifier.weight(1f).fillMaxSize()) {
+                SpendPanel(BannerBottomRightShape, lower, ink, Modifier.weight(1f).fillMaxSize()) {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("OF SPENDING", style = type.labelSmall, color = lowerQuiet, maxLines = 1, modifier = Modifier.weight(1f))

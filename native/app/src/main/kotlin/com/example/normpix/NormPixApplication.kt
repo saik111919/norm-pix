@@ -25,7 +25,9 @@ import com.example.normpix.reminders.ReminderNotifications
 import com.example.normpix.reminders.RemindersController
 import com.example.normpix.reminders.RemindersDatabase
 import com.example.normpix.settings.AppPreferences
+import com.example.normpix.settings.IconStyle
 import com.example.normpix.storage.EncryptedDatabases
+import com.example.normpix.ui.components.LucideIcons
 import com.example.normpix.wallet.ActivityHost
 import com.example.normpix.wallet.AppLockService
 import com.example.normpix.wallet.CardBankLinker
@@ -40,6 +42,11 @@ import com.example.normpix.wallet.passes.InMemoryPassVault
 import com.example.normpix.wallet.passes.MlKitPassCodeReader
 import com.example.normpix.wallet.passes.PassCodeReader
 import com.example.normpix.wallet.passes.PassesController
+import com.example.normpix.wallet.vault.FileIdentityVault
+import com.example.normpix.wallet.vault.FileVaultMediaStore
+import com.example.normpix.wallet.vault.IdentitiesController
+import com.example.normpix.wallet.vault.InMemoryIdentityVault
+import com.example.normpix.wallet.vault.InMemoryVaultMediaStore
 import com.example.normpix.wallet.NfcTagReveal
 import com.example.normpix.wallet.PrefsTagStore
 import com.example.normpix.wallet.ReaderModeNfcTagReveal
@@ -123,12 +130,17 @@ class AppContainer(
     val passes: PassesController = PassesController(InMemoryPassVault()),
     /** Reads a card's code from a picture on the device; null where there is no reader (tests): the number is then typed. */
     val passScanner: PassCodeReader? = null,
+    /** Encrypted identity cards and scanned documents (Wallet > Passes & IDs); in memory only in tests and the sample set. */
+    val identities: IdentitiesController = IdentitiesController(InMemoryIdentityVault(), InMemoryVaultMediaStore()),
 ) {
     /** A reminder whose alert screen should open (notification tapped), consumed by the UI. */
     val reminderAlerts = MutableStateFlow<Long?>(null)
 
     /** Set when a card-expiry notification was tapped: the UI opens Wallet, then clears it. */
     val walletRequests = MutableStateFlow(false)
+
+    /** A pass id opened from a home-screen pinned shortcut: the UI opens Wallet > Passes & IDs and shows the pass once unlocked. */
+    val passRequests = MutableStateFlow<String?>(null)
 
     /** Set when an update notification was tapped: the UI opens the update page (once unlocked), then clears it. */
     val updateRequests = MutableStateFlow(false)
@@ -143,6 +155,8 @@ class NormPixApplication : Application() {
     lateinit var container: AppContainer
         private set
 
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     override fun onCreate() {
         super.onCreate()
         // First, so that a failure while the app is starting is kept too: a report of every exception nothing catches, on this phone.
@@ -151,8 +165,6 @@ class NormPixApplication : Application() {
         // the Cash account in it), plain or encrypted. None: a new install, or one whose storage was cleared.
         val hadData = EncryptedDatabases.exists(this, FinanceDatabase.DB_NAME)
         container = buildContainer(this)
-        // What the system recorded of the last run ending badly (not responding, a native crash), which the handler cannot see.
-        CrashReporting.takeProcessExits(this, container.preferences)
         welcomeNewInstall(hadData)
         ReminderNotifications.createChannel(this)
         CardExpiryNotifications.createChannel(this)
@@ -165,8 +177,14 @@ class NormPixApplication : Application() {
         followCardsForExpiry()
         followCardsForBanks()
         container.updates?.start()
-        // Delete any card-scan photo left behind if the app was killed while the camera was open.
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { runCatching { CardScanner.sweep(this@NormPixApplication) } }
+        // Process-exit IPC/disk reads, leftover camera cleanup, and Lucide icon table loading run off the main thread at cold start.
+        appScope.launch(Dispatchers.IO) {
+            runCatching { CrashReporting.takeProcessExits(this@NormPixApplication, container.preferences) }
+            runCatching { CardScanner.sweep(this@NormPixApplication) }
+            if (container.preferences.state.value.iconStyle == IconStyle.Lucide) {
+                runCatching { LucideIcons.table(this@NormPixApplication) }
+            }
+        }
         followUpdateSettings()
         followAutoBackupSettings()
         followLedgerForWidgets()
@@ -179,7 +197,7 @@ class NormPixApplication : Application() {
     private fun followAutoBackupSettings() {
         val service = container.autoBackup ?: return
         val preferences = container.preferences
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+        appScope.launch {
             runCatching { service.tidy() }
             preferences.state
                 .map { it.autoBackupPlan() }
@@ -205,7 +223,7 @@ class NormPixApplication : Application() {
      */
     private fun followLedgerForWidgets() {
         val container = container
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+        appScope.launch {
             combine(container.finance.state, container.preferences.state) { finance, prefs ->
                 listOf(finance.revision, prefs.amountsHidden, prefs.walletLockEnabled, prefs.appLockScope)
             }
@@ -226,7 +244,7 @@ class NormPixApplication : Application() {
     private fun followUpdateSettings() {
         val updater = container.updates?.takeIf { it.enabled } ?: return
         val preferences = container.preferences
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+        appScope.launch {
             preferences.state
                 .map { it.updateCheckPlan() }
                 .distinctUntilChanged()
@@ -241,7 +259,7 @@ class NormPixApplication : Application() {
      */
     private fun followCardsForExpiry() {
         val cards = container.cards
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+        appScope.launch {
             if (cards.state.value is CardsState.Loading) cards.load()
             cards.state.collect { state -> if (state is CardsState.Ready) container.expiry.sync(state.cards) }
         }
@@ -254,7 +272,7 @@ class NormPixApplication : Application() {
      */
     private fun followCardsForBanks() {
         val container = container
-        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+        appScope.launch {
             container.finance.state.first { it.status == FinanceStatus.Ready }
             val linker = CardBankLinker(container.cards, container.finance)
             // collect, not collectLatest: a link in progress is a vault write and must not be cancelled half way.
@@ -304,6 +322,11 @@ class NormPixApplication : Application() {
                 // Beside the card vault, made the same way and under its key, in a file of its own (see FilePassVault).
                 passes = PassesController(FilePassVault(File(app.filesDir, "pass_vault.bin"))),
                 passScanner = MlKitPassCodeReader(app),
+                // Encrypted identity cards and scanned documents, sealed with domain separation ("vault_docs" / "vault_media").
+                identities = IdentitiesController(
+                    FileIdentityVault(File(app.filesDir, "vault_docs.bin")),
+                    FileVaultMediaStore(app),
+                ),
             )
             return built
         }

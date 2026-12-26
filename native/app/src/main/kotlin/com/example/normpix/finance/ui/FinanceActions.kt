@@ -14,8 +14,10 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.NotificationAdd
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.ShoppingCart
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material.icons.outlined.Unarchive
 import com.example.normpix.ui.components.Icon
 import androidx.compose.material3.ListItem
@@ -29,6 +31,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
+import com.example.normpix.finance.data.ForecloseLoanRequest
+import com.example.normpix.finance.data.PurchaseEmiRequest
 import com.example.normpix.finance.domain.Account
 import com.example.normpix.finance.domain.AccountKind
 import com.example.normpix.finance.domain.Category
@@ -39,6 +43,7 @@ import com.example.normpix.finance.domain.debtBalancePhrase
 import com.example.normpix.finance.domain.settleUpFor
 import com.example.normpix.finance.domain.FinanceConflictException
 import com.example.normpix.finance.domain.FinanceTransaction
+import com.example.normpix.finance.domain.FinanceValidationException
 import com.example.normpix.finance.domain.Person
 import com.example.normpix.finance.domain.RecurringRule
 import com.example.normpix.finance.domain.RepeatSuggestion
@@ -48,7 +53,9 @@ import com.example.normpix.finance.domain.TransactionType
 import com.example.normpix.finance.domain.billingCycleSummary
 import com.example.normpix.finance.domain.firstOccurrenceAfter
 import com.example.normpix.finance.domain.goalSaved
+import com.example.normpix.finance.domain.largestPartCategory
 import com.example.normpix.finance.domain.settledCutoff
+import com.example.normpix.finance.domain.splitTotal
 import com.example.normpix.finance.share.NoSharedPictureReader
 import com.example.normpix.finance.share.PaymentAppReceipts
 import com.example.normpix.finance.share.PictureText
@@ -113,9 +120,23 @@ class FinanceActions(
      */
     fun addTransaction(type: TransactionType = TransactionType.Expense, accountId: Long? = null, personId: Long? = null): Job =
         scope.launch {
+            val emiSeed = arrayOfNulls<PurchaseEmiSeed>(1)
             overlays.sheet<Boolean> { dismiss ->
-                WithReminders { TransactionEditorSheet(type, existingId = null, onDone = dismiss, initialAccountId = accountId, initialPersonId = personId) }
+                WithReminders {
+                    TransactionEditorSheet(
+                        type,
+                        existingId = null,
+                        onDone = dismiss,
+                        initialAccountId = accountId,
+                        initialPersonId = personId,
+                        onPayInEmis = { seed ->
+                            emiSeed[0] = seed
+                            dismiss(null)
+                        },
+                    )
+                }
             }
+            emiSeed[0]?.let { seed -> createPurchaseEmi(seed = seed).join() }
         }
 
     /**
@@ -158,7 +179,7 @@ class FinanceActions(
                 val shared = listOf(text, pictureText.orEmpty()).filter { it.isNotBlank() }.joinToString("\n\n")
                 val now = LocalDateTime.now()
                 // A payment app's receipt is read by that app's own reader; anything else by the general rules.
-                when (val reading = PaymentAppReceipts.read(text, read, state.currency, now.toLocalDate())) {
+                when (val reading = PaymentAppReceipts.readAsync(text, read, state.currency, now.toLocalDate())) {
                     SharedTextReading.Empty -> overlays.alert(
                         title = "Nothing to add",
                         message = "NormPix can add a transaction from the message or the receipt picture a payment or bank app " +
@@ -197,7 +218,7 @@ class FinanceActions(
                         }
                         if (goAhead) {
                             openSharedDraft(
-                                SharedTransactionImport.prefill(draft, shared, state, finance.repository, now, cards?.cards.orEmpty())
+                                SharedTransactionImport.prefill(draft, shared, state.toImportContext(), finance.repository, now, cards?.cards.orEmpty())
                                     .copy(fromPicture = fromPicture, readText = pictureText, picture = staged),
                             )
                         }
@@ -287,6 +308,123 @@ class FinanceActions(
         }
     }
 
+    /**
+     * Opens [PurchaseEmiSheet] for a new bulk-purchase EMI (optionally pre-filled from [seed] or [fundingAccountId]), creates the
+     * sub-loan and purchase atomically with Undo, and links an automatic reminder when auto-recording is enabled.
+     */
+    fun createPurchaseEmi(
+        fundingAccountId: Long? = null,
+        seed: PurchaseEmiSeed? = null,
+    ): Job = scope.launch {
+        val pictureEdit = seed?.pictureEdit ?: PictureEdit.Unchanged
+        val draftFile = (pictureEdit as? PictureEdit.Attach)?.draft
+        try {
+            val request = overlays.sheet<PurchaseEmiRequest>(expandable = true) { dismiss ->
+                PurchaseEmiSheet(
+                    fundingAccountId = seed?.fundingAccountId ?: fundingAccountId,
+                    initialAmount = seed?.amount,
+                    initialCategoryId = seed?.categoryId,
+                    initialPayee = seed?.payee,
+                    initialNote = seed?.note,
+                    initialOccurredAt = seed?.occurredAt,
+                    initialPersonId = seed?.personId,
+                    initialTagIds = seed?.tagIds.orEmpty(),
+                    onSave = dismiss,
+                )
+            } ?: return@launch
+            val (result, undo) = finance.createPurchaseEmiUndoably(request, pictureEdit)
+            haptics.success()
+            result.emiRule?.let { rule -> reminders?.linkAutomatically(rule) }
+            snackbars.offerUndo("EMI created for ${result.subLoan.name}", finance, undo, scope)
+        } catch (e: FinanceValidationException) {
+            snackbars.show(e.message, SnackbarKind.Error)
+        } catch (e: FinanceConflictException) {
+            snackbars.show(e.message, SnackbarKind.Error)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            snackbars.show("Couldn't create the EMI. Your other data is unchanged.", SnackbarKind.Error)
+        } finally {
+            finance.pictures?.discard(draftFile)
+        }
+    }
+
+    /**
+     * Converts an existing expense [transaction] (or its entire split group) into a bulk-purchase EMI via [PurchaseEmiSheet],
+     * saving undoably and linking an automatic EMI reminder when enabled.
+     */
+    fun convertToEmi(transaction: FinanceTransaction): Job = scope.launch {
+        val parts = splitPartsOf(transaction)
+        val splitSum = if (parts.size >= 2) splitTotal(parts) else null
+        val initialCategory = if (parts.size >= 2) largestPartCategory(parts) else transaction.categoryId
+        try {
+            val request = overlays.sheet<PurchaseEmiRequest>(expandable = true) { dismiss ->
+                PurchaseEmiSheet(
+                    convertFrom = transaction,
+                    splitTotal = splitSum,
+                    initialCategoryId = initialCategory,
+                    onSave = dismiss,
+                )
+            } ?: return@launch
+            val (result, undo) = finance.createPurchaseEmiUndoably(request)
+            haptics.success()
+            result.emiRule?.let { rule -> reminders?.linkAutomatically(rule) }
+            snackbars.offerUndo("Converted ${result.subLoan.name} to EMI", finance, undo, scope)
+        } catch (e: FinanceValidationException) {
+            snackbars.show(e.message, SnackbarKind.Error)
+        } catch (e: FinanceConflictException) {
+            snackbars.show(e.message, SnackbarKind.Error)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            snackbars.show("Couldn't convert to EMI. Your other data is unchanged.", SnackbarKind.Error)
+        }
+    }
+
+    /**
+     * Closes a loan or bulk-purchase EMI [account] early via [ForecloseLoanSheet]: stops automatic EMIs, posts the settlement
+     * entries atomically with Undo, and clears any linked EMI reminder once settled.
+     */
+    fun forecloseLoan(account: Account): Job = scope.launch {
+        val loanId = account.id ?: return@launch
+        val last = try {
+            finance.repository.lastLoanPayment(loanId, state.asOf ?: settledCutoff(LocalDateTime.now()))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val activeRuleId = try {
+            finance.repository.emiRuleOf(loanId)?.id
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val request = overlays.sheet<ForecloseLoanRequest>(expandable = true) { dismiss ->
+            ForecloseLoanSheet(loan = account, lastPayment = last, onForeclose = dismiss)
+        } ?: return@launch
+        try {
+            val (_, undo) = finance.forecloseLoanUndoably(request)
+            haptics.success()
+            snackbars.offerUndo(
+                "${account.name} closed early",
+                finance,
+                undo,
+                scope,
+                onSettled = { if (activeRuleId != null) reminders?.forget(activeRuleId) },
+            )
+        } catch (e: FinanceValidationException) {
+            snackbars.show(e.message, SnackbarKind.Error)
+        } catch (e: FinanceConflictException) {
+            snackbars.show(e.message, SnackbarKind.Error)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            snackbars.show("Couldn't close the EMI. Your other data is unchanged.", SnackbarKind.Error)
+        }
+    }
+
     fun editTransaction(transaction: FinanceTransaction) {
         scope.launch {
             overlays.sheet<Boolean> { dismiss -> WithReminders { TransactionEditorSheet(transaction.type, existingId = transaction.id, onDone = dismiss) } }
@@ -303,9 +441,11 @@ class FinanceActions(
 
     fun showDetails(transaction: FinanceTransaction) {
         scope.launch {
-            // The tag whose chip was tapped, if one was: the sheet closes, then its transactions open (an object, not a primitive, held
-            // by the sheet's lambda - see below).
+            // The tag, EMI sub-loan, or convert target chosen inside the sheet: the sheet closes first, then we navigate or open
+            // the next sheet (reference arrays, not primitives, to avoid Compose stack-trace mapping issues).
             val tagToOpen = arrayOfNulls<Long>(1)
+            val subLoanToOpen = arrayOfNulls<Long>(1)
+            val convertTarget = arrayOfNulls<FinanceTransaction>(1)
             // A part of a split payment shows the whole payment: every part, read before the sheet opens.
             val parts = splitPartsOf(transaction)
             when (
@@ -320,6 +460,22 @@ class FinanceActions(
                             dismiss(null)
                         },
                         parts = parts,
+                        onOpenSubLoan = { id ->
+                            subLoanToOpen[0] = id
+                            dismiss(null)
+                        },
+                        onConvertToEmi = if (
+                            transaction.type == TransactionType.Expense &&
+                            transaction.financedByAccountId == null &&
+                            state.debts.none { it.transactionId == transaction.id }
+                        ) {
+                            {
+                                convertTarget[0] = transaction
+                                dismiss(null)
+                            }
+                        } else {
+                            null
+                        },
                         onAction = dismiss,
                     )
                 }
@@ -330,7 +486,11 @@ class FinanceActions(
                 DetailAction.Unsplit -> unsplitNow(parts)
                 DetailAction.Delete -> deleteTransactionNow(transaction)
                 DetailAction.Remind -> reminders?.about(transaction)
-                null -> tagToOpen[0]?.let { navigator.openTagHistory(it) }
+                null -> when {
+                    convertTarget[0] != null -> convertToEmi(convertTarget[0]!!)
+                    subLoanToOpen[0] != null -> navigator.openAccountHistory(subLoanToOpen[0]!!)
+                    tagToOpen[0] != null -> navigator.openTagHistory(tagToOpen[0]!!)
+                }
             }
         }
     }
@@ -555,12 +715,19 @@ class FinanceActions(
             val isDefault = state.defaultAccountId == account.id
             val owed = (-state.balanceOf(account.id!!)).coerceAtLeast(0)
             val actions = buildList {
-                // A loan is for paying off: its EMI comes first.
-                if (account.isLoan && !account.archived) add(SheetAction("emi", Icons.Outlined.Payments, "Record EMI"))
+                // A loan is for paying off: its EMI and early closure come first.
+                if (account.isLoan && !account.archived) {
+                    add(SheetAction("emi", Icons.Outlined.Payments, "Record EMI"))
+                    if (owed > 0) add(SheetAction("foreclose", Icons.Outlined.TaskAlt, "Close early"))
+                }
                 // A credit card is for spending on and paying off: those two come first.
                 if (account.kind == AccountKind.Card && !account.archived) {
                     add(SheetAction("pay", Icons.Outlined.Payments, if (owed > 0) "Pay bill · ${state.money.format(owed)} owed" else "Pay bill"))
                     add(SheetAction("spend", Icons.Outlined.ShoppingCart, "Add expense on this card"))
+                }
+                // Any non-loan active account can fund a bulk-purchase EMI.
+                if (!account.isLoan && !account.archived) {
+                    add(SheetAction("buy_emi", Icons.Outlined.Schedule, "Buy on EMI"))
                 }
                 add(SheetAction("edit", Icons.Outlined.Edit, "Edit"))
                 // A card's bill, a balance to check: an account can be what a reminder is about.
@@ -589,7 +756,9 @@ class FinanceActions(
             when (action) {
                 "pay" -> payBill(account)
                 "emi" -> recordEmi(account)
+                "foreclose" -> forecloseLoan(account)
                 "spend" -> addTransaction(TransactionType.Expense, accountId = account.id)
+                "buy_emi" -> createPurchaseEmi(fundingAccountId = account.id)
                 "edit" -> {
                     val edited = overlays.sheet<Account> { dismiss -> AccountFormSheet(existing = account, onDone = dismiss) }
                     if (edited != null) snackbars.show("${edited.name} updated")
@@ -976,6 +1145,7 @@ internal fun AppSnackbars.offerUndo(
                     false
                 }
                 if (back) {
+                    finance.settle(undo)
                     show("Undone")
                 } else {
                     finance.settle(undo)

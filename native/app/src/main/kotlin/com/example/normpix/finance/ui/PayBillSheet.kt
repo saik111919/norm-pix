@@ -68,7 +68,7 @@ fun PayBillSheet(card: Account, suggested: Long? = null, onDone: (Boolean?) -> U
     val decimals = finance.currency.decimals
 
     val owed = maxOf(0L, -finance.balanceOf(card.id!!))
-    val sources = finance.activeAccounts.filter { it.id != card.id }
+    val sources = finance.activeAccounts.filter { it.id != card.id && !it.isLoan }
 
     // The bill a banner opened this for (what is unpaid of the last statement), else everything that is owed.
     val start = suggested?.takeIf { it in 1..owed } ?: owed

@@ -35,6 +35,9 @@ object ReminderNotifications {
     // A channel's sound and audio attributes are locked in by Android the first
     // time it's created, so this id is versioned: change the id (not the
     // attributes) if they ever need to change.
+    // JOAT Dynamic Pill contract (2026-12-26): keep CHANNEL_ID, CATEGORY_REMINDER,
+    // VISIBILITY_PRIVATE, and the public version ("Reminder" / "Something is due")
+    // stable, or tell the owner before changing them.
     const val CHANNEL_ID = "normpix_reminders_alarm"
     const val ACTION_ALARM = "com.example.normpix.REMINDER_ALARM"
     const val ACTION_COMPLETE = "com.example.normpix.REMINDER_COMPLETE"

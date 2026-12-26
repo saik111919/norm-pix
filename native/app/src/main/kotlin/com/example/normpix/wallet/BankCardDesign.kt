@@ -113,9 +113,6 @@ class BankBrandTheme(
  * [BankLogoView] asks [BankLogoResolver] for the bank's artwork.
  */
 object BankCardDesign {
-    /** Gradient colors for a bank name. */
-    fun gradientFor(bankName: String): List<Color> = themeFor(bankName).gradientColors
-
     /** Resolves the branding theme for [bankName]. */
     fun themeFor(bankName: String): BankBrandTheme {
         val normalized = bankName.trim().lowercase()

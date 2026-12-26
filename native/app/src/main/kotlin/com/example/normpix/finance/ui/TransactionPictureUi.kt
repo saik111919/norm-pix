@@ -446,6 +446,40 @@ private const val ZOOM_STEP = 1.5f
  */
 @Composable
 fun PictureViewer(picture: File, onDismiss: () -> Unit) {
+    PictureViewerDialog(onDismiss = onDismiss) { close ->
+        val bitmap = rememberPictureBitmap(picture, TransactionPictures.MAX_SIDE)
+        PictureStage(title = "Picture", bitmap = bitmap, onDismiss = close)
+    }
+}
+
+/**
+ * Full-screen zoomable viewer for any asynchronously decoded [ImageBitmap] (such as an encrypted vault document
+ * scan), sharing the same dark stage, page transition, pinch/double-tap zoom, and toolbar as [PictureViewer].
+ */
+@Composable
+fun PictureViewer(
+    title: String = "Receipt",
+    loadBitmap: suspend () -> ImageBitmap?,
+    onDismiss: () -> Unit,
+) {
+    PictureViewerDialog(onDismiss = onDismiss) { close ->
+        val bitmap by produceState<ImageBitmap?>(null, loadBitmap) {
+            value = try {
+                loadBitmap()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+        }
+        PictureStage(title = title, bitmap = bitmap, onDismiss = close)
+    }
+}
+
+@Composable
+private fun PictureViewerDialog(onDismiss: () -> Unit, content: @Composable (close: () -> Unit) -> Unit) {
     val style = LocalPageAnimation.current
     val reduced = rememberReducedMotion()
     val transitions = remember(style, reduced) { PageTransitions(style, reduced) }
@@ -470,16 +504,15 @@ fun PictureViewer(picture: File, onDismiss: () -> Unit) {
         // styles' page is the whole screen, wherever it is put.
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
             AnimatedVisibility(visibleState = shown, enter = transitions.opening, exit = transitions.closing) {
-                PageWindow { PictureStage(picture, onDismiss = close) }
+                PageWindow { content(close) }
             }
         }
     }
 }
 
 @Composable
-private fun PictureStage(picture: File, onDismiss: () -> Unit) {
+private fun PictureStage(title: String, bitmap: ImageBitmap?, onDismiss: () -> Unit) {
     Box(Modifier.fillMaxSize()) {
-        val bitmap = rememberPictureBitmap(picture, TransactionPictures.MAX_SIDE)
         var scale by remember { mutableFloatStateOf(1f) }
         var offset by remember { mutableStateOf(Offset.Zero) }
         var size by remember { mutableStateOf(IntSize.Zero) }
@@ -522,7 +555,7 @@ private fun PictureStage(picture: File, onDismiss: () -> Unit) {
             if (bitmap != null) {
                 Image(
                     bitmap,
-                    contentDescription = "Attached picture",
+                    contentDescription = if (title == "Picture") "Attached picture" else title,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
@@ -557,7 +590,13 @@ private fun PictureStage(picture: File, onDismiss: () -> Unit) {
             ) {
                 ViewerButton(Icons.AutoMirrored.Rounded.ArrowBack, "Close", onDismiss)
                 Spacer(Modifier.width(AppSpacing.md))
-                Text("Picture", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             // The zoom tools, a glass pill at the bottom.
             if (bitmap != null) {

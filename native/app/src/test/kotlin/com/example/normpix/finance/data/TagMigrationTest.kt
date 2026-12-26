@@ -299,10 +299,17 @@ class TagMigrationTest {
             val db = upgraded.writableDatabase
             assertTrue(FinanceDatabase.VERSION >= 15)
             assertEquals(FinanceDatabase.VERSION, db.version, "opened at the current version")
-            // Every row as it was - the transactions with the column version 17 added (null on each) set aside.
+            // Every row as it was - the columns version 17 and 19 added (null on each) and onOpen's meta flag set aside.
+            val v19AccountCols = setOf("loan_parent_account_id", "loan_tax_bp", "loan_category_id")
             for (table in tables) {
                 val now = db.rows(table)
-                assertEquals(before.getValue(table), if (table == "transactions") now.map { it - "split_group" } else now, "$table is exactly as it was")
+                val normalized = when (table) {
+                    "accounts" -> now.map { it - v19AccountCols }
+                    "transactions" -> now.map { it - "split_group" - "financed_by_account_id" }
+                    "meta" -> now.filterNot { it["key"] == "brand_icons_migrated" }
+                    else -> now
+                }
+                assertEquals(before.getValue(table), normalized, "$table is exactly as it was")
             }
             // The two tables and their indexes are there, and empty.
             assertTrue(setOf("tags", "transaction_tags").all { it in schemaNames(db, "table") })
@@ -311,15 +318,29 @@ class TagMigrationTest {
             assertEquals(0, count(db, "transaction_tags"))
             assertEquals(listOf("id", "name", "created_at"), columnsOf(db, "tags"))
             assertEquals(listOf("transaction_id", "tag_id"), columnsOf(db, "transaction_tags"))
-            // Nothing that was there changed shape: every table and index of version 14 has the same SQL - but for the split group
-            // column version 17 added to transactions (SQLite writes it into the table's own SQL; compared without whitespace).
+            // Nothing that was there changed shape: every table and index of version 14 has the same SQL - but for the columns
+            // added in versions 17 and 19 (SQLite writes them into the table's own SQL; compared without whitespace).
             val after = schemaSql(db)
+            fun String.squashed() = replace(Regex("\\s+"), "")
             for ((name, sql) in schemaBefore) {
-                if (name == "transactions") {
-                    fun String.squashed() = replace(Regex("\\s+"), "")
-                    assertEquals(sql!!.squashed().replace("pictureTEXT)", "pictureTEXT,split_groupTEXT)"), after[name]!!.squashed(), "transactions: as it was, with the split group")
-                } else {
-                    assertEquals(sql, after[name], "$name is as it was")
+                when (name) {
+                    "accounts" -> assertEquals(
+                        sql!!.squashed().replace(
+                            "loan_startINTEGER)",
+                            "loan_startINTEGER,loan_parent_account_idINTEGER,loan_tax_bpINTEGER,loan_category_idINTEGER)",
+                        ),
+                        after[name]!!.squashed(),
+                        "accounts: as it was, with the v19 sub-loan columns",
+                    )
+                    "transactions" -> assertEquals(
+                        sql!!.squashed().replace(
+                            "pictureTEXT)",
+                            "pictureTEXT,split_groupTEXT,financed_by_account_idINTEGERREFERENCESaccounts(id)ONDELETESETNULL)",
+                        ),
+                        after[name]!!.squashed(),
+                        "transactions: as it was, with split_group and financed_by_account_id",
+                    )
+                    else -> assertEquals(sql, after[name], "$name is as it was")
                 }
             }
         } finally {

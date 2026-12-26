@@ -268,6 +268,17 @@ class StatementImportFlowTest {
     // ------------------------------------------------------------------ the preview
 
     @Test
+    fun largeStatementsFinishReadingBeforeReview() {
+        file("Date,Description,Debit,Credit\n" + "13/10/2026,Cafe,10,\n".repeat(120))
+        open()
+        tapRow()
+        waitFor("120 transactions found")
+        compose.onNodeWithText("Review").performClick()
+        waitFor("Review the transactions")
+        waitFor("Import 120 of 120")
+    }
+
+    @Test
     fun `the preview has a tick box on every row, a summary, and the account it goes into`() {
         addAccount("HDFC Savings")
         file(StatementFixtures.withWithdrawals)

@@ -99,12 +99,15 @@ internal object FinanceRows {
         putNullable("number_ending", a.numberEnding)
         putNullable("number_start", a.numberStart)
         putNullable("card_id", a.cardId)
-        // An account is a loan when it has a principal; the five columns are all set or all empty.
+        // An account is a loan when it has a principal; the loan columns are set together or all empty.
         putNullable("loan_principal", a.loan?.principal)
         putNullable("loan_rate_bp", a.loan?.rateBp)
         putNullable("loan_tenure_months", a.loan?.tenureMonths)
         putNullable("loan_emi", a.loan?.emi)
         putNullable("loan_start", a.loan?.start?.atStartOfDay()?.toStorage())
+        putNullable("loan_parent_account_id", a.loan?.parentAccountId)
+        putNullable("loan_tax_bp", a.loan?.taxBp?.takeIf { it > 0 })
+        putNullable("loan_category_id", a.loan?.categoryId)
     }
 
     fun bank(b: CustomBank) = ContentValues().apply {
@@ -149,7 +152,10 @@ internal object FinanceRows {
         val start = c.longOrNull("loan_start")?.toLocalDateTime()?.toLocalDate() ?: return null
         // The EMI is worked out from the others where it was left empty (a loan made outside the app); nothing writes it so.
         val emi = c.longOrNull("loan_emi") ?: if (principal > 0 && tenure > 0 && rateBp in 0..MAX_LOAN_RATE_BP) emiFor(principal, rateBp, tenure) else return null
-        return LoanTerms(principal, rateBp, tenure, emi, start)
+        val parentAccountId = c.longOrNull("loan_parent_account_id")
+        val taxBp = c.intOrNull("loan_tax_bp") ?: 0
+        val categoryId = c.longOrNull("loan_category_id")
+        return LoanTerms(principal, rateBp, tenure, emi, start, parentAccountId = parentAccountId, taxBp = taxBp, categoryId = categoryId)
     }
 
     fun category(cat: Category) = ContentValues().apply {
@@ -194,6 +200,7 @@ internal object FinanceRows {
         putNullable("person_id", t.personId)
         putNullable("picture", t.picture)
         putNullable("split_group", t.splitGroup)
+        putNullable("financed_by_account_id", t.financedByAccountId)
     }
 
     fun person(p: Person) = ContentValues().apply {
@@ -232,6 +239,7 @@ internal object FinanceRows {
         personId = c.longOrNull("person_id"),
         picture = c.stringOrNull("picture"),
         splitGroup = c.stringOrNull("split_group"),
+        financedByAccountId = c.longOrNull("financed_by_account_id"),
     )
 
     fun tag(t: Tag) = ContentValues().apply {

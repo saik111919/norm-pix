@@ -143,10 +143,7 @@ private val SPENDABLE_KINDS = setOf(AccountKind.Cash, AccountKind.Bank, AccountK
  */
 @Suppress("UNUSED_PARAMETER")
 fun spendableAccounts(accounts: List<Account>, balances: Map<Long, Long>): Set<Long> =
-    accounts
-        .filter { it.id != null && !it.archived && it.kind in SPENDABLE_KINDS && it.openingBalance >= 0L && !it.isLoan }
-        .mapNotNull { it.id }
-        .toSet()
+    ScheduledCashflow.spendableAccountIds(accounts)
 
 /**
  * When what is charged to a card on [date] must be paid: the due date of the statement that charge falls in (a charge on the
@@ -184,10 +181,10 @@ private class Entry(
 fun buildForecast(facts: ForecastFacts, end: LocalDate, everyday: Boolean): Forecast {
     val today = facts.today
     val last = if (end.isAfter(today)) end else today
-    val spendable = spendableAccounts(facts.accounts, facts.balances)
+    val spendable = ScheduledCashflow.spendableAccountIds(facts.accounts)
     val billed = facts.cards.mapNotNull { it.account.id }.toSet()
-    val unbilledCards = facts.accounts.filter { it.kind == AccountKind.Card && !it.archived && it.id != null && it.id !in billed }
-        .mapNotNull { it.id }.toSet()
+    val unbilledCards = ScheduledCashflow.unbilledCardIds(facts.accounts, billed)
+    val byId = facts.accounts.associateBy { it.id }
 
     val entries = mutableListOf<Entry>()
     for (t in facts.upcoming) {
@@ -196,12 +193,17 @@ fun buildForecast(facts: ForecastFacts, end: LocalDate, everyday: Boolean): Fore
             entries += Entry(date, t.type, t.amount, t.accountId, t.toAccountId, t.payee, t.categoryId, ForecastSource.Entered)
         }
     }
-    for (rule in facts.rules) {
-        if (!rule.active || rule.isFinished) continue
-        for (occurrence in occurrencesUntil(rule, last)) {
-            // One that is due but not yet recorded (later today, or before the next refresh) is today's.
-            val date = occurrence.toLocalDate().let { if (it.isBefore(today)) today else it }
-            entries += Entry(date, rule.type, rule.amount, rule.accountId, rule.toAccountId, rule.payee, rule.categoryId, ForecastSource.Repeating)
+    for ((date, rule) in ScheduledCashflow.expandActiveRules(facts.rules, today, last, clampPastToToday = true)) {
+        entries += Entry(date, rule.type, rule.amount, rule.accountId, rule.toAccountId, rule.payee, rule.categoryId, ForecastSource.Repeating)
+    }
+    // Chronological order so running loan balances amortize accurately across month 1..N when estimating EMI interest GST.
+    entries.sortBy { it.date }
+
+    val loanOutstanding = HashMap<Long, Long>()
+    for (account in facts.accounts) {
+        val id = account.id ?: continue
+        if (account.loan != null) {
+            loanOutstanding[id] = (-(facts.balances[id] ?: 0L)).coerceAtLeast(0L)
         }
     }
 
@@ -209,26 +211,55 @@ fun buildForecast(facts: ForecastFacts, end: LocalDate, everyday: Boolean): Fore
     val charges = HashMap<Long, MutableList<Pair<LocalDate, Long>>>()
     val payments = HashMap<Long, MutableList<Pair<LocalDate, Long>>>()
     for (e in entries) {
-        if (e.type == TransactionType.Transfer && e.toAccountId != null && e.toAccountId in billed) {
+        val fromSubLoan = byId[e.accountId]?.isSubLoan == true
+        // A future-dated EMI conversion transfer (sub-loan -> billed card) is a conversion credit, not a card bill payment.
+        if (e.type == TransactionType.Transfer && e.toAccountId != null && e.toAccountId in billed && !fromSubLoan) {
             payments.getOrPut(e.toAccountId) { mutableListOf() } += e.date to e.amount
         }
         val effect = when (e.type) {
             TransactionType.Income -> if (e.accountId in spendable) e.amount else 0L
-            TransactionType.Expense -> when (e.accountId) {
-                in spendable -> -e.amount
-                in billed -> {
-                    charges.getOrPut(e.accountId) { mutableListOf() } += e.date to e.amount
-                    0L
+            TransactionType.Expense -> {
+                if (e.accountId in loanOutstanding) {
+                    loanOutstanding[e.accountId] = (loanOutstanding[e.accountId] ?: 0L) + e.amount
                 }
-                in unbilledCards -> -e.amount
-                else -> 0L
+                when (e.accountId) {
+                    in spendable -> -e.amount
+                    in billed -> {
+                        charges.getOrPut(e.accountId) { mutableListOf() } += e.date to e.amount
+                        0L
+                    }
+                    in unbilledCards -> -e.amount
+                    else -> 0L
+                }
             }
             TransactionType.Transfer -> {
+                if (e.accountId in loanOutstanding) {
+                    loanOutstanding[e.accountId] = (loanOutstanding[e.accountId] ?: 0L) + e.amount
+                }
+                val toId = e.toAccountId
+                val toLoan = toId?.let { byId[it]?.loan }
+                val extraTax = if (toId != null && toLoan != null) {
+                    val owed = loanOutstanding[toId] ?: 0L
+                    val split = emiSplit(owed, toLoan.rateBp, e.amount, toLoan.taxBp)
+                    if (split != null) {
+                        loanOutstanding[toId] = (owed - split.principal).coerceAtLeast(0L)
+                    }
+                    if (toLoan.taxBp > 0) split?.tax ?: 0L else 0L
+                } else {
+                    0L
+                }
+                val total = e.amount + extraTax
                 val from = e.accountId in spendable
                 val to = e.toAccountId != null && e.toAccountId in spendable
                 when {
-                    from && !to -> -e.amount
+                    from && !to -> -total
                     !from && to -> e.amount
+                    e.accountId in billed && !to -> {
+                        // A transfer charged out of a billed credit card (e.g. a card-funded EMI) lands on that card's statement bill.
+                        charges.getOrPut(e.accountId) { mutableListOf() } += e.date to total
+                        0L
+                    }
+                    e.accountId in unbilledCards && !to -> -total
                     else -> 0L
                 }
             }
@@ -260,10 +291,8 @@ fun buildForecast(facts: ForecastFacts, end: LocalDate, everyday: Boolean): Fore
         var applied = 0L
         for ((due, amount) in bills) {
             // A transfer onto the card by its due date pays that much of what it asks for; none of it is counted twice.
-            val available = paid.filter { !it.first.isAfter(due) }.sumOf { it.second } - applied
-            val toPay = minOf(amount, available.coerceAtLeast(0L))
-            applied += toPay
-            val net = amount - toPay
+            val (net, nextApplied) = ScheduledCashflow.netCardBillAmount(amount, due, paid, applied)
+            applied = nextApplied
             if (net > 0 && !due.isAfter(last)) {
                 items += ForecastItem(due, -net, ForecastSource.CardBill, null, card.account.name, null, id, null)
             }

@@ -39,13 +39,18 @@ import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.CardGiftcard
 import androidx.compose.material.icons.outlined.CardMembership
 import androidx.compose.material.icons.outlined.ConfirmationNumber
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.NotificationAdd
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButton
@@ -106,10 +111,14 @@ import com.example.normpix.ui.components.DiscardChangesGuard
 import com.example.normpix.ui.components.EditorSheet
 import com.example.normpix.ui.components.GroupButton
 import com.example.normpix.ui.components.Icon
+import com.example.normpix.ui.components.LeadingIcon
+import com.example.normpix.ui.components.ListRow
+import com.example.normpix.ui.components.ListSection
 import com.example.normpix.ui.components.RevealVisibility
 import com.example.normpix.wallet.SectionAddButton
 import com.example.normpix.ui.components.rememberAppHaptics
 import com.example.normpix.ui.theme.AppIconSizes
+import com.example.normpix.ui.theme.AppLayout
 import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.wallet.WalletSectionHeader
@@ -139,9 +148,14 @@ internal val PassKind.icon
         PassKind.Other -> Icons.Outlined.Badge
     }
 
-/** The Wallet's heading for the passes: what they are, how many, and Add. */
+/** The Wallet's heading for the passes: what they are, how many, Import (optional), and Add. */
 @Composable
-fun PassesHeader(count: Int?, onAdd: () -> Unit, modifier: Modifier = Modifier) {
+fun PassesHeader(
+    count: Int?,
+    onAdd: () -> Unit,
+    modifier: Modifier = Modifier,
+    onImport: (() -> Unit)? = null,
+) {
     WalletSectionHeader(
         title = "Loyalty & gift cards",
         summary = when (count) {
@@ -150,7 +164,21 @@ fun PassesHeader(count: Int?, onAdd: () -> Unit, modifier: Modifier = Modifier) 
             else -> "$count saved, encrypted and kept on this device"
         },
         modifier = modifier,
-        action = { SectionAddButton("Add", onAdd) },
+        action = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                if (onImport != null) {
+                    TextButton(
+                        onClick = onImport,
+                        modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                    ) {
+                        Icon(Icons.Outlined.FileOpen, contentDescription = null, modifier = Modifier.size(AppIconSizes.md))
+                        Spacer(Modifier.width(AppSpacing.xs))
+                        Text("Import", maxLines = 1)
+                    }
+                }
+                SectionAddButton("Add", onAdd)
+            }
+        },
     )
 }
 
@@ -259,16 +287,19 @@ internal fun groupedNumber(number: String): String {
 }
 
 /** What a pass's sheet was closed with. */
-enum class PassAction { Edit, Delete }
+enum class PassAction { Edit, Delete, Copy, PinShortcut, RemindExpiry }
 
 /**
  * One pass at the counter: its name and kind, its code large on white and its number under it - the screen at full brightness while it
- * is open, so a scanner reads it - and, for a gift card, what is left on it, until when, and its PIN behind Show. Edit and Delete below.
+ * is open, so a scanner reads it - and, for a gift card, what is left on it, until when, and its PIN behind Show. Copy, Pin to home,
+ * Remind before expiry, Edit and Delete below.
  */
 @Composable
 fun PassSheet(pass: StoredPass, onAction: (PassAction?) -> Unit) {
     val finance = rememberFinanceState()
     val scheme = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val canPin = remember(context) { canPinPassShortcut(context) }
     var showPin by remember { mutableStateOf(false) }
     FullBrightness()
     Column(
@@ -309,12 +340,46 @@ fun PassSheet(pass: StoredPass, onAction: (PassAction?) -> Unit) {
                     }
                 }
             }
+        } else if (pass.expiry != null) {
+            Spacer(Modifier.height(AppSpacing.lg))
+            Text("Valid until ${shortDate(pass.expiry.atStartOfDay())}", style = MaterialTheme.typography.bodyLarge)
         }
         if (pass.note.isNotBlank()) {
             Spacer(Modifier.height(AppSpacing.md))
             Text(pass.note, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
         }
         Spacer(Modifier.height(AppSpacing.xl))
+        ListSection {
+            item {
+                ListRow(
+                    headline = "Copy",
+                    supporting = if (pass.hasPin) "Copy card number or PIN" else "Copy card number",
+                    leading = { LeadingIcon(Icons.Outlined.ContentCopy) },
+                    onClick = { onAction(PassAction.Copy) },
+                )
+            }
+            if (canPin) {
+                item {
+                    ListRow(
+                        headline = "Pin to home",
+                        supporting = "Open this card in one tap from your home screen",
+                        leading = { LeadingIcon(Icons.Outlined.Home) },
+                        onClick = { onAction(PassAction.PinShortcut) },
+                    )
+                }
+            }
+            if (pass.expiry != null) {
+                item {
+                    ListRow(
+                        headline = "Remind before expiry",
+                        supporting = "Set a reminder 7 days before ${shortDate(pass.expiry.atStartOfDay())}",
+                        leading = { LeadingIcon(Icons.Outlined.NotificationAdd) },
+                        onClick = { onAction(PassAction.RemindExpiry) },
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(AppSpacing.lg))
         ConnectedButtonGroup(
             buttons = listOf(
                 GroupButton("Edit", Icons.Outlined.Edit, scheme.surfaceContainerHighest, scheme.onSurface) { onAction(PassAction.Edit) },
@@ -414,18 +479,19 @@ fun PassFormSheet(
             } catch (_: Exception) {
                 scanNote = "Couldn't read that picture. Try another, or type the number."
             } finally {
-                photo?.delete()
+                photo?.let { f -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { f.delete() } }
                 scanning = false
             }
         }
     }
 
-    var pendingPhoto by remember { mutableStateOf<Pair<File, Uri>?>(null) }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
-        val target = pendingPhoto
-        pendingPhoto = null
-        if (target == null) return@rememberLauncherForActivityResult
-        if (taken) read(target.second, target.first) else target.first.delete()
+    val launchCamera = photoTarget?.let { targetFactory ->
+        com.example.normpix.wallet.rememberCameraCapture(
+            lock = lock,
+            newTarget = targetFactory,
+            onCaptured = { file, uri -> read(uri, file) },
+            onLaunchError = { scanNote = "Couldn't open the camera on this phone." },
+        )
     }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> if (uri != null) read(uri, null) }
 
@@ -496,23 +562,12 @@ fun PassFormSheet(
         if (reader != null) {
             Spacer(Modifier.height(AppSpacing.sm))
             Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)) {
-                if (photoTarget != null) {
+                if (launchCamera != null) {
                     TextButton(
                         enabled = !scanning,
                         onClick = {
                             scanNote = null
-                            val target = photoTarget()
-                            pendingPhoto = target
-                            // Leaving for the camera isn't leaving NormPix: keep the open form unlocked.
-                            lock.expectExternalActivity()
-                            try {
-                                camera.launch(target.second)
-                            } catch (_: Exception) {
-                                lock.cancelExternalActivity()
-                                target.first.delete()
-                                pendingPhoto = null
-                                scanNote = "Couldn't open the camera on this phone."
-                            }
+                            launchCamera()
                         },
                     ) {
                         Icon(Icons.Outlined.PhotoCamera, contentDescription = null, modifier = Modifier.size(ButtonDefaults.IconSize))
@@ -631,3 +686,72 @@ fun PassFormSheet(
 
 /** How many of the palette's colours a pass is offered. */
 private const val PASS_COLORS = 6
+
+private const val MAX_IMPORT_PREVIEW_ROWS = 25
+
+/**
+ * Confirmation sheet for an offline pass import: summarizes how many cards were parsed, surfaces any
+ * warnings, and previews the cards with masked number endings only.
+ */
+@Composable
+fun PassImportReviewSheet(
+    preview: PassImportPreview,
+    onConfirm: () -> Unit,
+) {
+    val count = preview.passes.size
+    val cardWord = if (count == 1) "card" else "cards"
+    val subtitle = buildString {
+        append("From ")
+        append(preview.sourceName)
+        if (preview.skipped > 0) {
+            append(" · ")
+            append(preview.skipped)
+            append(" skipped")
+        }
+    }
+    EditorSheet(
+        title = "Import $count $cardWord",
+        subtitle = subtitle,
+        saveLabel = "Import $count $cardWord",
+        onSave = onConfirm,
+    ) {
+        if (preview.warnings.isNotEmpty()) {
+            ListSection(title = "Notes") {
+                for (warning in preview.warnings) {
+                    item {
+                        ListRow(
+                            headline = warning,
+                            leading = { LeadingIcon(Icons.Outlined.WarningAmber) },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(AppSpacing.lg))
+        }
+        ListSection(title = "Cards to add") {
+            for (pass in preview.passes.take(MAX_IMPORT_PREVIEW_ROWS)) {
+                val details = listOfNotNull(
+                    pass.kind.label,
+                    pass.format.label,
+                    pass.ending.takeIf { it.isNotEmpty() }?.let { "•• $it" },
+                ).joinToString(" · ")
+                item {
+                    ListRow(
+                        headline = pass.name,
+                        supporting = details,
+                        leading = { LeadingIcon(pass.kind.icon) },
+                    )
+                }
+            }
+            val remaining = count - MAX_IMPORT_PREVIEW_ROWS
+            if (remaining > 0) {
+                item {
+                    ListRow(
+                        headline = "+ $remaining more ${if (remaining == 1) "card" else "cards"}",
+                        supporting = "All $count $cardWord will be added and encrypted on this device.",
+                    )
+                }
+            }
+        }
+    }
+}

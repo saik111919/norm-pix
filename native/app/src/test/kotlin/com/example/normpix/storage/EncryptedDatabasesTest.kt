@@ -77,7 +77,10 @@ class EncryptedDatabasesTest {
         }
 
         override fun open(file: File, key: ByteArray?): SupportSQLiteDatabase {
-            val version = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { it.version }
+            val (version, wal) = SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                val mode = db.rawQuery("PRAGMA journal_mode", null).use { c -> if (c.moveToFirst()) c.getString(0) else "" }
+                db.version to mode.equals("wal", ignoreCase = true)
+            }
             val callback = object : SupportSQLiteOpenHelper.Callback(version) {
                 override fun onCreate(db: SupportSQLiteDatabase) = Unit
 
@@ -85,6 +88,7 @@ class EncryptedDatabasesTest {
             }
             return FrameworkSQLiteOpenHelperFactory()
                 .create(SupportSQLiteOpenHelper.Configuration.builder(context).name(file.name).callback(callback).build())
+                .apply { if (wal) setWriteAheadLoggingEnabled(true) }
                 .writableDatabase
         }
     }

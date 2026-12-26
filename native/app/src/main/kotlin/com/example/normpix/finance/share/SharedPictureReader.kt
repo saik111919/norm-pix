@@ -31,7 +31,19 @@ data class PictureText(
     val headline: String? = null,
     val lines: List<PictureLine> = emptyList(),
     val name: String? = null,
-)
+) {
+    /** Already sorted when building the text for the review sheet. A copy with different lines starts fresh. */
+    internal var orderedRows: List<ReceiptRow>? = null
+        private set
+
+    internal companion object {
+        fun fromLines(lines: List<PictureLine>, name: String?): PictureText {
+            val rows = ReceiptLayout.rowsOf(lines)
+            val text = rows.joinToString("\n") { row -> row.cells.joinToString("\n") { it.text.trim() } }
+            return PictureText(text, SharedTransactionParser.headline(lines), lines, name).also { it.orderedRows = rows }
+        }
+    }
+}
 
 /** Reads the text in a picture (a payment app's receipt screenshot, a photo of a bill). */
 fun interface SharedPictureReader {
@@ -51,28 +63,13 @@ object NoSharedPictureReader : SharedPictureReader {
  */
 class MlKitSharedPictureReader(private val context: Context) : SharedPictureReader {
     override suspend fun read(picture: Uri): PictureText? = try {
-        withTimeoutOrNull<PictureText?>(TIMEOUT_MS) {
-            val bitmap = withContext(Dispatchers.IO) { decodePicture(context.contentResolver, picture, MAX_SIDE) }
-                ?: return@withTimeoutOrNull null
-            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            try {
-                val found = suspendCancellableCoroutine { continuation ->
-                    recognizer.process(InputImage.fromBitmap(bitmap, 0))
-                        .addOnSuccessListener { continuation.resume(it) }
-                        .addOnFailureListener { continuation.resumeWithException(it) }
-                }
-                val lines = found.textBlocks.flatMap { block -> block.lines }.flatMap(::piecesOf)
-                val name = withContext(Dispatchers.IO) { pictureName(context.contentResolver, picture) }
-                if (lines.isEmpty()) {
-                    PictureText(found.text, name = name)
-                } else {
-                    // Read as a person reads it, which is not the order the recognizer gives: a label can come out two lines from its value.
-                    val text = ReceiptLayout(ReceiptLayout.rowsOf(lines)).readingText
-                    PictureText(text, SharedTransactionParser.headline(lines), lines, name)
-                }
-            } finally {
-                recognizer.close()
-                bitmap.recycle()
+        withTimeoutOrNull(TIMEOUT_MS) {
+            withContext(Dispatchers.IO) {
+                val bitmap = decodePicture(context.contentResolver, picture, MAX_SIDE) ?: return@withContext null
+                val found = recognize(bitmap)
+                val lines = found.textBlocks.flatMap { block -> block.lines.flatMap(::piecesOf) }
+                val name = pictureName(context.contentResolver, picture)
+                if (lines.isEmpty()) PictureText(found.text, name = name) else PictureText.fromLines(lines, name)
             }
         }?.takeIf { it.text.isNotBlank() }
     } catch (e: CancellationException) {
@@ -83,11 +80,36 @@ class MlKitSharedPictureReader(private val context: Context) : SharedPictureRead
         null
     }
 
+    // Cancelling a coroutine does not cancel ML Kit. Keep its input alive until the task finishes,
+    // then release it before assembling the receipt or querying the provider for the file name.
+    private suspend fun recognize(bitmap: Bitmap): Text = suspendCancellableCoroutine { continuation ->
+        val recognizer = try {
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        } catch (e: Throwable) {
+            bitmap.recycle()
+            throw e
+        }
+        fun release() {
+            recognizer.close()
+            bitmap.recycle()
+        }
+        try {
+            recognizer.process(InputImage.fromBitmap(bitmap, 0)).addOnCompleteListener { task ->
+                release()
+                if (task.isSuccessful) continuation.resume(task.result)
+                else continuation.resumeWithException(task.exception ?: IllegalStateException("Reading stopped"))
+            }
+        } catch (e: Throwable) {
+            release()
+            throw e
+        }
+    }
+
     /** A recognized line as pieces: its words, each with any ₹ read as a digit put back, apart where a wide gap parts them. */
     private fun piecesOf(line: Text.Line): List<PictureLine> {
         val words = line.elements.mapNotNull { word ->
             val box = word.boundingBox ?: return@mapNotNull null
-            val sure = try {
+            val sure = if (!rupeeFront.matches(word.text)) emptyList() else try {
                 word.symbols.map { it.confidence }
             } catch (_: RuntimeException) {
                 emptyList()
@@ -183,21 +205,27 @@ internal fun decodePicture(resolver: ContentResolver, uri: Uri, maxSide: Int): B
     while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSide) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample }
     val decoded = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
-    val degrees = try {
-        val orientation = resolver.openInputStream(uri)?.use {
+    val orientation = try {
+        resolver.openInputStream(uri)?.use {
             ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         }
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
-            else -> 0
-        }
     } catch (_: Exception) {
-        0
+        null
     }
-    if (degrees == 0) return decoded
-    val upright = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(degrees.toFloat()) }, true)
+    val transform = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> transform.setScale(1f, -1f)
+        ExifInterface.ORIENTATION_ROTATE_90 -> transform.setRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> transform.setRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> transform.setRotate(270f)
+        ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_TRANSVERSE -> {
+            transform.setRotate(if (orientation == ExifInterface.ORIENTATION_TRANSPOSE) 90f else 270f)
+            transform.postScale(-1f, 1f)
+        }
+        else -> return decoded
+    }
+    val upright = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, transform, true)
     if (upright !== decoded) decoded.recycle()
     return upright
 }

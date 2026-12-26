@@ -117,6 +117,12 @@ data class Account(
 ) {
     /** Whether this account is a loan, by its kind or by carrying loan details. */
     val isLoan: Boolean get() = loan != null || kind == AccountKind.Loan
+
+    /**
+     * Whether this loan is a hidden child EMI sub-loan tied to a parent card or bank account ([LoanTerms.parentAccountId]).
+     * Child sub-loans are hidden from Wallet's top-level account list and pickers and shown under their parent account instead.
+     */
+    val isSubLoan: Boolean get() = loan?.parentAccountId != null
 }
 
 /** How many digits of an account's number are kept (see [Account.numberEnding]): the last four, which is what apps show. */
@@ -195,6 +201,12 @@ data class FinanceTransaction(
      * adds up by category changes. See `Splits.kt`; only the repository's split functions ever set or clear it.
      */
     val splitGroup: String? = null,
+    /**
+     * The child EMI sub-loan account that financed this purchase, or null for an ordinary transaction (DB v19).
+     * Under Cash-Basis spending (default for Home and Budgets), rows with a non-null link are excluded from upfront spend while
+     * each monthly principal transfer onto that sub-loan counts under the sub-loan's purchase category; Accrual view counts this row directly.
+     */
+    val financedByAccountId: Long? = null,
 )
 
 /** Whether [name] is the name of an attached picture as the app files them: never a path, so it can only name its own files. */

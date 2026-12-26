@@ -128,6 +128,7 @@ fun FinanceSnapshot.trimmedForBackup(): FinanceSnapshot {
     }
 
     val used = HashSet<Long>()
+    accounts.mapNotNullTo(used) { it.loan?.categoryId }
     transactions.mapNotNullTo(used) { it.categoryId }
     budgets.mapNotNullTo(used) { it.categoryId }
     recurringRules.mapNotNullTo(used) { it.categoryId }
@@ -193,8 +194,12 @@ object FinanceBackupCodec {
      * "occurredAt", "note", "transactionId", "createdAt", "updatedAt"}`; `kind` is "lent", "borrowed", "repaid_to_me" or "repaid_by_me";
      * `transactionId` the transaction that moved the money, or null). Optional - absent is none - so a file of version 1 to 7 is read and
      * restored exactly as before; an app from before this refuses a version 8 file rather than restoring it without what people owe.
+     *
+     * 9 (2026-12-25): bulk-purchase and credit-card EMIs as hidden child sub-loans. Optional fields on `accounts[].loan`
+     * (`"parentAccountId"`, `"taxBp"`, `"categoryId"`) and on `transactions[]` (`"financedByAccountId"`). All optional - absent is none/0 -
+     * so version 1 to 8 files read and restore identically; older apps refuse version 9 rather than dropping EMI links or GST settings.
      */
-    const val FORMAT_VERSION = 8
+    const val FORMAT_VERSION = 9
 
     private val prettyJson = Json { prettyPrint = true }
     private val isoLocal: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS")
@@ -244,6 +249,9 @@ object FinanceBackupCodec {
                                             put("tenureMonths", loan.tenureMonths)
                                             put("emi", loan.emi)
                                             put("start", loan.start.toString())
+                                            loan.parentAccountId?.let { put("parentAccountId", it) }
+                                            if (loan.taxBp != 0) put("taxBp", loan.taxBp)
+                                            loan.categoryId?.let { put("categoryId", it) }
                                         },
                                     )
                                 }
@@ -405,6 +413,8 @@ object FinanceBackupCodec {
                                 }
                                 // Only on a part of a split payment (that holds): every other one is written as it always was.
                                 if (t.splitGroup != null && t.splitGroup in holding) put("splitGroup", t.splitGroup)
+                                // Only on a purchase financed by a child EMI sub-loan (version 9).
+                                t.financedByAccountId?.let { put("financedByAccountId", it) }
                             },
                         )
                     }
@@ -617,6 +627,8 @@ object FinanceBackupCodec {
                     tagIds = tagIdsOf(m, id),
                     // Absent in every file before version 7, and on a transaction that is not part of a split payment.
                     splitGroup = splitGroupOf(m, id),
+                    // Absent in every file before version 9, and on an unfinanced transaction.
+                    financedByAccountId = m.longOrNull("financedByAccountId", "transaction"),
                 )
             },
             budgets = list("budgets").map { m ->
@@ -667,7 +679,10 @@ object FinanceBackupCodec {
             ?: throw BackupFormatError("A loan has an invalid date in \"start\".")
         val given = loan.longOrNull("emi", "loan")
         val emi = given ?: if (principal > 0 && tenure in 1..600 && rateBp in 0..MAX_LOAN_RATE_BP) emiFor(principal, rateBp, tenure) else 0L
-        return LoanTerms(principal, rateBp, tenure, emi, start)
+        val parentAccountId = loan.longOrNull("parentAccountId", "loan")
+        val taxBp = loan.longOrNull("taxBp", "loan")?.toIntOrClamped() ?: 0
+        val categoryId = loan.longOrNull("categoryId", "loan")
+        return LoanTerms(principal, rateBp, tenure, emi, start, parentAccountId = parentAccountId, taxBp = taxBp, categoryId = categoryId)
     }
 
     /**
@@ -796,6 +811,7 @@ object FinanceBackupCodec {
             if (a.numberStart != null && numberStartOrNull(a.numberStart) == null) add("Account \"${a.name}\" has a number start that is not $NUMBER_START_LENGTH digits.")
             if (a.kind == AccountKind.Cash) add("Account \"${a.name}\" has a number or a card but is cash.")
         }
+        val accountsById = s.accounts.associateBy { it.id }
         for (a in s.accounts) {
             val loan = a.loan
             if (loan == null) {
@@ -804,6 +820,23 @@ object FinanceBackupCodec {
             }
             loan.fault()?.let { add("Account \"${a.name}\" ${it.reason}.") }
             if (a.kind == AccountKind.Card) add("Account \"${a.name}\" has loan details but is a card.")
+            val parentId = loan.parentAccountId
+            if (parentId != null) {
+                val parent = accountsById[parentId]
+                when {
+                    parentId == a.id -> add("Account \"${a.name}\" cannot be an EMI under itself.")
+                    parent == null -> add("Account \"${a.name}\" is an EMI under an account that is not in the backup.")
+                    parent.isLoan -> add("Account \"${a.name}\" is an EMI under another loan.")
+                }
+            }
+            val catId = loan.categoryId
+            if (catId != null) {
+                if (catId !in categoryIds) {
+                    add("Account \"${a.name}\" refers to a missing EMI category.")
+                } else if (categoryTypes[catId] != CategoryType.Expense) {
+                    add("Account \"${a.name}\" uses a non-expense EMI category.")
+                }
+            }
         }
         val bankKeys = s.banks.mapTo(mutableSetOf()) { it.key }
         if (bankKeys.size != s.banks.size) add("The backup has duplicate banks.")
@@ -900,6 +933,12 @@ object FinanceBackupCodec {
             if (t.tagIds.isNotEmpty()) {
                 if (t.type == TransactionType.Transfer) add("Transaction #${t.id} is a transfer with tags.")
                 if (t.tagIds.any { it !in tagIds }) add("Transaction #${t.id} refers to a missing tag.")
+            }
+            val financedBy = t.financedByAccountId
+            if (financedBy != null) {
+                if (t.type != TransactionType.Expense) add("Transaction #${t.id} is marked as financed by an EMI but is not an expense.")
+                val loanAcc = accountsById[financedBy]
+                if (loanAcc == null || !loanAcc.isLoan) add("Transaction #${t.id} refers to a missing EMI loan account.")
             }
         }
         // A split payment holds together as the app's own do: 2 to 10 rows, all spending or all income (never a transfer), on one account,

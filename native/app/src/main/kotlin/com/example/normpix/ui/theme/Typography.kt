@@ -23,6 +23,9 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** Tabular figures keep columns of amounts aligned. */
+const val TABULAR_FIGURES = "tnum"
+
 /**
  * What the interface's text is set in: the typeface and, for GS Flex, its shape. For [InterfaceFont.Custom] it is also the font
  * file to draw with ([customFile], from [rememberCustomFontFile]); while that is null (the file is still being made ready, or is

@@ -1,16 +1,31 @@
 package com.example.normpix.wallet
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.core.content.FileProvider
+import com.example.normpix.finance.share.decodePicture
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Fields pulled off a photographed card via on-device OCR. Any field can be null if it wasn't confidently found. */
 data class ScannedCardData(
@@ -87,22 +102,49 @@ class CardScanner(private val context: Context) {
         return file to uri
     }
 
-    /** Recognizes the text in [photo] and parses it. Always deletes [photo]. */
+    /** Recognizes the text in [photo] and parses it off the main thread. Always deletes [photo]. */
     suspend fun read(photo: File): ScannedCardData {
-        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         try {
-            val text = suspendCancellableCoroutine { continuation ->
-                recognizer.process(InputImage.fromFilePath(context, Uri.fromFile(photo)))
-                    .addOnSuccessListener { continuation.resume(it.text) }
-                    .addOnFailureListener { continuation.resumeWithException(it) }
-            }
-            return CardTextParser.parse(text)
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
+            val found = withTimeoutOrNull(TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    val bitmap = decodePicture(context.contentResolver, Uri.fromFile(photo), MAX_SIDE) ?: return@withContext null
+                    recognize(bitmap)
+                }
+            } ?: throw CardScanException("Couldn't read that photo - try again with better lighting, or enter the details manually.")
+            return CardTextParser.parse(found.text)
+        } catch (e: CardScanException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw CardScanException("Couldn't read that photo - try again with better lighting, or enter the details manually.")
+        } catch (_: OutOfMemoryError) {
             throw CardScanException("Couldn't read that photo - try again with better lighting, or enter the details manually.")
         } finally {
+            withContext(Dispatchers.IO) { photo.delete() }
+        }
+    }
+
+    private suspend fun recognize(bitmap: Bitmap): Text = suspendCancellableCoroutine { continuation ->
+        val recognizer = try {
+            TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        } catch (e: Throwable) {
+            bitmap.recycle()
+            throw e
+        }
+        fun release() {
             recognizer.close()
-            photo.delete()
+            bitmap.recycle()
+        }
+        try {
+            recognizer.process(InputImage.fromBitmap(bitmap, 0)).addOnCompleteListener { task ->
+                release()
+                if (task.isSuccessful) continuation.resume(task.result)
+                else continuation.resumeWithException(task.exception ?: IllegalStateException("Card scan stopped"))
+            }
+        } catch (e: Throwable) {
+            release()
+            throw e
         }
     }
 
@@ -113,10 +155,59 @@ class CardScanner(private val context: Context) {
 
     companion object {
         private const val SCAN_DIR = "scan"
+        private const val MAX_SIDE = 3_000
+        private const val TIMEOUT_MS = 20_000L
 
         /** Removes any card-scan photos left in cache by an interrupted scan or process kill. */
         fun sweep(context: Context) {
             File(context.cacheDir, SCAN_DIR).listFiles()?.forEach { it.delete() }
+        }
+    }
+}
+
+/**
+ * Launches the system camera into a private cache file, surviving Activity recreation by storing the file path (String) in
+ * [rememberSaveable] and keeping [lock] open across the external camera trip.
+ */
+@Composable
+internal fun rememberCameraCapture(
+    lock: AppLockService,
+    newTarget: () -> Pair<File, Uri>,
+    onCaptured: (File, Uri) -> Unit,
+    onCancelled: (File) -> Unit = { it.delete() },
+    onLaunchError: () -> Unit = {},
+): () -> Unit {
+    var pendingPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { taken ->
+        val path = pendingPath
+        val uriStr = pendingUriString
+        pendingPath = null
+        pendingUriString = null
+        if (path == null) return@rememberLauncherForActivityResult
+        val file = File(path)
+        if (!taken) {
+            onCancelled(file)
+            return@rememberLauncherForActivityResult
+        }
+        val uri = uriStr?.let(Uri::parse) ?: Uri.fromFile(file)
+        onCaptured(file, uri)
+    }
+    return remember(lock, newTarget, launcher, onCaptured, onCancelled, onLaunchError) {
+        {
+            val (file, uri) = newTarget()
+            pendingPath = file.absolutePath
+            pendingUriString = uri.toString()
+            try {
+                lock.expectExternalActivity()
+                launcher.launch(uri)
+            } catch (_: Exception) {
+                lock.cancelExternalActivity()
+                file.delete()
+                pendingPath = null
+                pendingUriString = null
+                onLaunchError()
+            }
         }
     }
 }

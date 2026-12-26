@@ -57,7 +57,6 @@ import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -97,6 +96,7 @@ import com.example.normpix.navigation.rememberScrollAwareBarState
 import com.example.normpix.settings.AccountButtonTarget
 import com.example.normpix.settings.AppPrefsState
 import com.example.normpix.settings.BackButtonStyle
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.ui.theme.AppFrostedTokens
 import com.example.normpix.ui.theme.AppLayout
 import com.example.normpix.ui.theme.AppMotion
@@ -576,7 +576,8 @@ fun AppSubPage(
         derivedStateOf { !listState.canScrollForward || !listState.canScrollBackward }
     }
     val barGone = barScroll.hidden && !listAtEdge
-    val goneFraction by animateFloatAsState(
+    // Keep as State<Float> so reading it inside layout/draw modifiers never recomposes AppSubPage while scrolling.
+    val goneState = animateFloatAsState(
         targetValue = if (barGone) 1f else 0f,
         animationSpec = AppMotion.spatial(),
         label = "sub_page_back_bar_gone",
@@ -654,7 +655,7 @@ fun AppSubPage(
         }
         // Under the back row (or the search card over it) the page is blurred and faded into its own colour; it goes down with the row.
         if (showFloatingBackEffective || searchCard) {
-            FooterBlur(backdrop, Modifier.align(Alignment.BottomCenter), visible = { 1f - goneFraction })
+            FooterBlur(backdrop, Modifier.align(Alignment.BottomCenter), visible = { 1f - goneState.value })
         }
         // The page's own search or actions stand in for the tile that opens Search.
         val backRowCompanion = if (actionsAtBottom || searchCard) null else ({ navigator.openSearch() })
@@ -668,7 +669,7 @@ fun AppSubPage(
                         .then(if (showFloatingBackEffective) Modifier else Modifier.navigationBarsPadding())
                         .imePadding()
                         // As the row goes, the card goes down into its place, above the navigation bar.
-                        .offset { IntOffset(0, (goneFraction * (barHeightPx - navigationBarPx).coerceAtLeast(0)).roundToInt()) },
+                        .offset { IntOffset(0, (goneState.value * (barHeightPx - navigationBarPx).coerceAtLeast(0)).roundToInt()) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     BottomSearchCard(onHeightChange = { searchCardPx = it }) { bottomSearch() }
@@ -684,7 +685,7 @@ fun AppSubPage(
                                 spread = bottomControls,
                                 modifier = Modifier
                                     .onSizeChanged { barHeightPx = it.height }
-                                    .graphicsLayer { alpha = 1f - goneFraction.coerceIn(0f, 1f) },
+                                    .graphicsLayer { alpha = 1f - goneState.value.coerceIn(0f, 1f) },
                             )
                         }
                     }
@@ -701,8 +702,8 @@ fun AppSubPage(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .onSizeChanged { barHeightPx = it.height }
-                        .offset { IntOffset(0, (goneFraction * barHeightPx).roundToInt()) }
-                        .graphicsLayer { alpha = 1f - goneFraction.coerceIn(0f, 1f) },
+                        .offset { IntOffset(0, (goneState.value * barHeightPx).roundToInt()) }
+                        .graphicsLayer { alpha = 1f - goneState.value.coerceIn(0f, 1f) },
                 )
             }
         }
@@ -713,12 +714,21 @@ fun AppSubPage(
  * The account circle in the pill of a top-level page's header: the user's own picture (their emoji or initial, once they have
  * set a profile) and, as they chose in Settings, it opens their Profile or Settings.
  */
+private data class AccountButtonPrefs(
+    val target: AccountButtonTarget,
+    val name: String,
+    val emoji: String,
+    val photo: String,
+)
+
 @Composable
 private fun AccountButton() {
     val navigator = LocalNavigator.current
     val haptics = rememberAppHaptics()
-    val prefs = LocalAppPreferences.current?.state?.collectAsState()?.value
-    val target = prefs?.accountButtonTarget ?: AccountButtonTarget.Settings
+    val prefs = LocalAppPreferences.current?.collectPreference { p ->
+        AccountButtonPrefs(p.accountButtonTarget, p.profileName, p.profileEmoji, p.profilePhoto)
+    }?.value
+    val target = prefs?.target ?: AccountButtonTarget.Settings
     IconButton(
         onClick = {
             haptics.selection()
@@ -730,10 +740,10 @@ private fun AccountButton() {
         modifier = Modifier.size(40.dp).semantics { contentDescription = accountButtonLabel(target) },
     ) {
         ProfileAvatar(
-            name = prefs?.profileName.orEmpty(),
-            emoji = prefs?.profileEmoji.orEmpty(),
+            name = prefs?.name.orEmpty(),
+            emoji = prefs?.emoji.orEmpty(),
             size = 32.dp,
-            photo = prefs?.profilePhoto.orEmpty(),
+            photo = prefs?.photo.orEmpty(),
         )
     }
 }
@@ -762,9 +772,9 @@ const val PROFILE_BUTTON_LABEL = "Profile"
  */
 @Composable
 internal fun rememberBackButtonStyle(): BackButtonStyle {
-    val state = LocalAppPreferences.current?.state?.collectAsState()
+    val style = LocalAppPreferences.current?.collectPreference(AppPrefsState::backButtonStyle)?.value
     if (rememberBottomControls()) return BackButtonStyle.BottomDock
-    return state?.value?.backButtonStyle ?: AppPrefsState().backButtonStyle
+    return style ?: AppPrefsState().backButtonStyle
 }
 
 /**

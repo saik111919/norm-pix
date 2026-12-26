@@ -22,9 +22,8 @@ com/example/normpix/onboarding/TourArt.kt|0|0|1
 com/example/normpix/reminders/ReminderAlertCard.kt|0|0|1
 com/example/normpix/reminders/ReminderAlertScreen.kt|0|0|2
 com/example/normpix/reminders/ReminderLinks.kt|0|0|3
-com/example/normpix/screens/HomeScreen.kt|0|2|0
 com/example/normpix/screens/WalletScreen.kt|0|0|1
-com/example/normpix/settings/AppPreferences.kt|7|0|0
+com/example/normpix/settings/PreferenceChoices.kt|7|0|0
 com/example/normpix/settings/ui/AppearanceColors.kt|0|3|10
 com/example/normpix/settings/ui/AppearanceSectionPages.kt|0|0|1
 com/example/normpix/settings/ui/AppearanceSections.kt|0|0|1

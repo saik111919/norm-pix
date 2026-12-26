@@ -4,6 +4,8 @@ import com.example.normpix.finance.domain.CurrencySpec
 import com.example.normpix.finance.domain.TransactionType
 import com.example.normpix.finance.domain.parseMinorUnits
 import java.time.LocalDate
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * A payment app whose receipt NormPix reads by that app's own layout - which line is the payee, which figure the amount,
@@ -38,10 +40,20 @@ object PaymentAppReceipts {
 
     /** The app [receipt] is from, or null when it is none of [readers]' - or looks as much like two of them. */
     internal fun appOf(receipt: ReceiptLayout): PaymentAppReceipt? {
-        val scored = readers.map { it to it.signature(receipt) }.filter { it.second >= MIN_SIGNATURE }
-        val best = scored.maxOfOrNull { it.second } ?: return null
-        return scored.filter { it.second == best }.singleOrNull()?.first
+        var best = MIN_SIGNATURE - 1
+        var winner: PaymentAppReceipt? = null
+        for (reader in readers) {
+            val score = reader.signature(receipt)
+            if (score < best) continue
+            winner = if (score > best) reader else null
+            best = score
+        }
+        return winner
     }
+
+    /** Both the overlay and the editor call this from the main thread. */
+    suspend fun readAsync(words: String, picture: PictureText?, ledger: CurrencySpec, today: LocalDate): SharedTextReading =
+        withContext(Dispatchers.Default) { read(words, picture, ledger, today) }
 
     /**
      * Reads what another app shared: the [words] it sent (empty when none) and the text of its [picture]. A picture that is
@@ -51,22 +63,26 @@ object PaymentAppReceipts {
      * the reader doesn't know, such as a recharge).
      */
     fun read(words: String, picture: PictureText?, ledger: CurrencySpec, today: LocalDate): SharedTextReading {
-        if (picture != null) {
-            val receipt = ReceiptLayout.of(picture)
-            val app = appOf(receipt)
-            if (app != null) {
-                val byApp = app.read(receipt, ledger, today)
-                // Whichever app it is, a receipt that says it was a self transfer was one (see SelfTransfers).
-                val said = byApp.selfTransfer ?: SelfTransferCue.Words.takeIf { SelfTransferWords.saidIn(receipt.text) }
-                val read = byApp.copy(app = app.name, selfTransfer = said)
-                if (read.amount != null || read.ambiguousAmounts.isNotEmpty() || read.counterparty != null) {
-                    val fromWords = (SharedTransactionParser.read(words, ledger, today) as? SharedTextReading.Draft)?.draft
-                    return SharedTextReading.Draft(if (fromWords == null) read else read.filledFrom(fromWords))
-                }
+        if (picture == null) return SharedTransactionParser.read(words, ledger, today)
+        if (picture.text.length > SharedTransactionParser.MAX_LENGTH || words.length > SharedTransactionParser.MAX_LENGTH) return SharedTextReading.TooLong
+        val receipt = ReceiptLayout.of(picture)
+        val app = appOf(receipt)
+        if (app != null) {
+            val funding = ReceiptFunding.read(receipt.text, ledger)
+            val layout = funding?.paymentLayout(receipt) ?: receipt
+            val byApp = app.read(layout, ledger, today)
+            // Whichever app it is, a receipt that says it was a self transfer was one (see SelfTransfers).
+            val said = byApp.selfTransfer ?: SelfTransferCue.Words.takeIf { SelfTransferWords.saidIn(layout.text) }
+            val status = if (byApp.status == SharedStatus.Unknown) layout.status() else byApp.status
+            val read = byApp.copy(app = app.name, selfTransfer = said, status = status)
+            if (read.amount != null || read.ambiguousAmounts.isNotEmpty() || read.counterparty != null) {
+                val fromWords = (SharedTransactionParser.read(words, ledger, today) as? SharedTextReading.Draft)?.draft
+                val filled = if (fromWords == null) read else read.filledFrom(fromWords)
+                return SharedTextReading.Draft(funding?.applyTo(filled) ?: filled)
             }
         }
-        val all = listOf(words, picture?.text.orEmpty()).filter { it.isNotBlank() }.joinToString("\n\n")
-        return SharedTransactionParser.read(all, ledger, today, headline = picture?.headline)
+        val all = if (words.isBlank()) picture.text else words + "\n\n" + picture.text
+        return SharedTransactionParser.read(all, ledger, today, headline = picture.headline)
     }
 
     /** This draft, with what it lacks taken from [other]. */
@@ -87,6 +103,7 @@ object PaymentAppReceipts {
             instrument = instrument ?: other.instrument,
             maskedNumbers = maskedNumbers.ifEmpty { other.maskedNumbers },
             message = message ?: other.message,
+            rewardUsage = if (noAmount) other.rewardUsage else rewardUsage,
             selfTransfer = selfTransfer ?: other.selfTransfer,
             otherAccountText = otherAccountText ?: other.otherAccountText,
             otherMaskedNumbers = otherMaskedNumbers.ifEmpty { other.otherMaskedNumbers },
@@ -102,7 +119,7 @@ class ReceiptRow internal constructor(val cells: List<PictureLine>) {
     val text: String = cells.joinToString(" ") { it.text.trim() }
 
     /** True when the row, or one of its pieces on its own, is all [pattern] matches. */
-    internal fun has(pattern: Regex): Boolean = pattern.matches(text) || cells.any { pattern.matches(it.text.trim()) }
+    internal fun has(pattern: Regex): Boolean = pattern.matches(text) || (cells.size > 1 && cells.any { pattern.matches(it.text.trim()) })
 }
 
 /**
@@ -134,7 +151,7 @@ class ReceiptLayout internal constructor(
     companion object {
         fun of(picture: PictureText): ReceiptLayout {
             val placed = picture.lines.any { it.right > it.left && it.bottom > it.top }
-            val rows = if (placed) rowsOf(picture.lines) else rowsOf(picture.text)
+            val rows = if (placed) picture.orderedRows ?: rowsOf(picture.lines) else rowsOf(picture.text)
             return ReceiptLayout(rows, picture.headline, picture.name, placed)
         }
 
@@ -203,6 +220,8 @@ private const val MAX_FIGURE_DIGITS = 7
  * of the tick ("₹74 O") only from one with a ₹ in front, since "45 0" could be a figure.
  */
 internal fun amountSighting(piece: String): AmountSighting? {
+    // Even with separators and a badge a seven-digit amount is short. Don't match whole paragraphs as figures.
+    if (piece.length > 48 || piece.none(Char::isDigit)) return null
     val text = SharedTransactionParser.normalize(piece).trim()
     figureIn(text)?.let { return it }
     val withoutMark = text.replace(badgeMark, "")

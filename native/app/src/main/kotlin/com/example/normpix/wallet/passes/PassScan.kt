@@ -1,14 +1,20 @@
 package com.example.normpix.wallet.passes
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
+import com.example.normpix.finance.share.decodePicture
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** What a picture of a card's code said: the number it holds and the type of code it is. Its [toString] does not say the number. */
 class ScannedPassCode(val number: String, val format: PassCodeFormat) {
@@ -29,13 +35,13 @@ fun interface PassCodeReader {
  */
 class MlKitPassCodeReader(private val context: Context) : PassCodeReader {
     override suspend fun read(picture: Uri): ScannedPassCode {
-        val scanner = BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_ALL_FORMATS).build())
         try {
-            val codes = suspendCancellableCoroutine { continuation ->
-                scanner.process(InputImage.fromFilePath(context, picture))
-                    .addOnSuccessListener { continuation.resume(it) }
-                    .addOnFailureListener { continuation.resumeWithException(it) }
-            }
+            val codes = withTimeoutOrNull(TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    val bitmap = decodePicture(context.contentResolver, picture, MAX_SIDE) ?: return@withContext null
+                    scan(bitmap)
+                }
+            } ?: throw PassScanException("Couldn't read that picture. Try another, or type the number.")
             val best = codes
                 .filter { !it.rawValue.isNullOrEmpty() }
                 .maxByOrNull { code -> code.boundingBox?.let { it.width() * it.height() } ?: 0 }
@@ -43,16 +49,41 @@ class MlKitPassCodeReader(private val context: Context) : PassCodeReader {
             return ScannedPassCode(best.rawValue!!, formatOf(best.format))
         } catch (e: PassScanException) {
             throw e
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             throw PassScanException("Couldn't read that picture. Try another, or type the number.")
-        } finally {
+        } catch (_: OutOfMemoryError) {
+            throw PassScanException("Couldn't read that picture. Try another, or type the number.")
+        }
+    }
+
+    private suspend fun scan(bitmap: Bitmap): List<Barcode> = suspendCancellableCoroutine { continuation ->
+        val scanner = try {
+            BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_ALL_FORMATS).build())
+        } catch (e: Throwable) {
+            bitmap.recycle()
+            throw e
+        }
+        fun release() {
             scanner.close()
+            bitmap.recycle()
+        }
+        try {
+            scanner.process(InputImage.fromBitmap(bitmap, 0)).addOnCompleteListener { task ->
+                release()
+                if (task.isSuccessful) continuation.resume(task.result)
+                else continuation.resumeWithException(task.exception ?: IllegalStateException("Barcode scan stopped"))
+            }
+        } catch (e: Throwable) {
+            release()
+            throw e
         }
     }
 
     companion object {
+        private const val MAX_SIDE = 3_000
+        private const val TIMEOUT_MS = 20_000L
         /** ML Kit's code type as the app's; one it has no name for is drawn as Code 128, which holds any text. */
         fun formatOf(format: Int): PassCodeFormat = when (format) {
             Barcode.FORMAT_CODE_128 -> PassCodeFormat.Code128

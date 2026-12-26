@@ -6,10 +6,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import com.example.normpix.banks.BankCatalog
 import com.example.normpix.finance.domain.AccountKind
-import com.example.normpix.finance.ui.brandNamesToKey
 import com.example.normpix.storage.DatabaseEngine
 import com.example.normpix.storage.insertOrThrow
 import com.example.normpix.storage.rawQuery
+import com.example.normpix.storage.transaction
 import java.io.Closeable
 import java.time.LocalDateTime
 
@@ -38,11 +38,24 @@ class FinanceDatabase(
         object : SupportSQLiteOpenHelper.Callback(VERSION) {
             override fun onConfigure(db: SupportSQLiteDatabase) {
                 db.setForeignKeyConstraintsEnabled(true)
+                if (name != null) {
+                    runCatching { db.enableWriteAheadLogging() }
+                    if (!db.isReadOnly) {
+                        runCatching { db.query("PRAGMA synchronous = NORMAL").use { it.moveToFirst() } }
+                    }
+                }
+                if (!db.isReadOnly) {
+                    runCatching { db.query("PRAGMA temp_store = MEMORY").use { it.moveToFirst() } }
+                }
             }
 
             override fun onCreate(db: SupportSQLiteDatabase) {
                 createSchema(db)
                 seedDefaults(db, clock())
+                db.execSQL(
+                    "INSERT OR REPLACE INTO $META (key, value) VALUES (?, ?)",
+                    arrayOf<Any>(META_BRAND_ICONS_MIGRATED, "1"),
+                )
             }
 
             override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -66,10 +79,11 @@ class FinanceDatabase(
                 if (oldVersion < 16) addGoals(db)
                 if (oldVersion < 17) addSplitGroup(db)
                 if (oldVersion < 18) addDebts(db)
+                if (oldVersion < 19) addBulkEmis(db)
             }
 
             override fun onOpen(db: SupportSQLiteDatabase) {
-                migrateBrandCategoryIcons(db)
+                migrateBrandCategoryIconsIfNeeded(db)
                 // A safety net, not a migration: a database whose version says it has every column but which lacks one (a build that
                 // numbered its versions differently, a restore of an older file) would refuse every account write. Only ever adds.
                 runCatching { ensureAccountColumns(db) }
@@ -85,9 +99,13 @@ class FinanceDatabase(
                 // And the money owed between the user and people (version 18): read with the rest of the reference data, so a database
                 // numbered 18 without the table would not load. Only ever creates what is missing; never touches a row.
                 runCatching { if (!db.isReadOnly) addDebts(db) }
+                // And bulk-purchase / credit-card EMI links (version 19): only adds missing columns/index; never touches a row.
+                runCatching { if (!db.isReadOnly) addBulkEmis(db) }
             }
         },
-    )
+    ).apply {
+        if (name != null) setWriteAheadLoggingEnabled(true)
+    }
 
     /** The database, opened - and made, or brought up to this version - the first time it is asked for. */
     val writableDatabase: SupportSQLiteDatabase get() = helper.writableDatabase
@@ -98,12 +116,10 @@ class FinanceDatabase(
 
     companion object {
         const val DB_NAME = "normpix_finance.db"
-        const val VERSION = 18
+        const val VERSION = 19
 
         /**
-         * The columns that make an account a loan (version 14), all empty for an account that is not one: what was borrowed and the
-         * monthly EMI in minor units, the yearly interest in basis points (1050 = 10.50%), the length in months, and the day of the
-         * first EMI as every moment here is kept (see `toStorage`: milliseconds of the wall-clock day, so INTEGER, not text).
+         * The five columns that make an account a loan (version 14): all empty for an account that is not one.
          * An account is a loan when `loan_principal` is not null.
          */
         private val LOAN_COLUMNS = listOf(
@@ -112,6 +128,16 @@ class FinanceDatabase(
             "loan_tenure_months" to "INTEGER",
             "loan_emi" to "INTEGER",
             "loan_start" to "INTEGER",
+        )
+
+        /**
+         * Additional columns for hidden child EMI sub-loans tied to a parent card or bank account (version 19):
+         * all empty for standalone loans and regular accounts.
+         */
+        private val SUB_LOAN_COLUMNS = listOf(
+            "loan_parent_account_id" to "INTEGER",
+            "loan_tax_bp" to "INTEGER",
+            "loan_category_id" to "INTEGER",
         )
 
         /** The columns an account has beyond its first ones, as the migrations from version 2 on add them, with their types. */
@@ -123,7 +149,7 @@ class FinanceDatabase(
             "number_ending" to "TEXT",
             "card_id" to "TEXT",
             "number_start" to "TEXT",
-        ) + LOAN_COLUMNS
+        ) + LOAN_COLUMNS + SUB_LOAN_COLUMNS
 
         /** Adds any of [ACCOUNT_EXTRA_COLUMNS] the accounts table lacks (empty for every account, as the migrations leave them). */
         fun ensureAccountColumns(db: SupportSQLiteDatabase) {
@@ -145,6 +171,9 @@ class FinanceDatabase(
         const val BUDGETS = "budgets"
         const val RECURRING_RULES = "recurring_rules"
         const val META = "meta"
+
+        /** `meta` flag set to `"1"` once [migrateBrandCategoryIcons] has run so `onOpen` skips redundant updates. */
+        const val META_BRAND_ICONS_MIGRATED = "brand_icons_migrated"
 
         /** The tags the user named (version 15). */
         const val TAGS = "tags"
@@ -181,7 +210,10 @@ class FinanceDatabase(
                   loan_rate_bp INTEGER,
                   loan_tenure_months INTEGER,
                   loan_emi INTEGER,
-                  loan_start INTEGER
+                  loan_start INTEGER,
+                  loan_parent_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                  loan_tax_bp INTEGER,
+                  loan_category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL
                 )
                 """.trimIndent(),
             )
@@ -252,6 +284,7 @@ class FinanceDatabase(
                   person_id INTEGER REFERENCES $PEOPLE(id) ON DELETE SET NULL,
                   picture TEXT,
                   split_group TEXT,
+                  financed_by_account_id INTEGER REFERENCES $ACCOUNTS(id) ON DELETE SET NULL,
                   CHECK (
                     (type = 'transfer' AND to_account_id IS NOT NULL
                        AND to_account_id != account_id AND category_id IS NULL)
@@ -269,6 +302,7 @@ class FinanceDatabase(
             db.execSQL("CREATE INDEX idx_tx_recurring ON $TRANSACTIONS(recurring_id)")
             db.execSQL("CREATE INDEX idx_tx_person ON $TRANSACTIONS(person_id, occurred_at)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_tx_split ON $TRANSACTIONS(split_group)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tx_financed ON $TRANSACTIONS(financed_by_account_id)")
             createPersonGuards(db)
             createPersonGuards(db, RECURRING_RULES, "rule")
             db.execSQL(
@@ -291,6 +325,25 @@ class FinanceDatabase(
             addTags(db)
             addGoals(db)
             addDebts(db)
+        }
+
+        /**
+         * Version 19: bulk-purchase and credit-card EMIs modelled as hidden child sub-loans (`finance/domain/Loans.kt`).
+         * Adds three nullable columns on `accounts` (`loan_parent_account_id`, `loan_tax_bp`, `loan_category_id` via
+         * [ensureAccountColumns]) and one nullable column + index on `transactions` (`financed_by_account_id`).
+         * Strictly additive and idempotent: never modifies existing rows and safe to re-run from `onOpen`.
+         */
+        fun addBulkEmis(db: SupportSQLiteDatabase) {
+            if (db.isReadOnly) return
+            ensureAccountColumns(db)
+            val have = db.rawQuery("PRAGMA table_info($TRANSACTIONS)", null).use { cursor ->
+                buildSet { while (cursor.moveToNext()) add(cursor.getString(cursor.getColumnIndexOrThrow("name"))) }
+            }
+            if (have.isEmpty()) return
+            if ("financed_by_account_id" !in have) {
+                db.execSQL("ALTER TABLE $TRANSACTIONS ADD COLUMN financed_by_account_id INTEGER REFERENCES $ACCOUNTS(id) ON DELETE SET NULL")
+            }
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_tx_financed ON $TRANSACTIONS(financed_by_account_id)")
         }
 
         /**
@@ -486,14 +539,44 @@ class FinanceDatabase(
             createPersonGuards(db, RECURRING_RULES, "rule")
         }
 
-        /**
-         * Version 7: updates categories whose names match known services/brands to use their authentic brand icon key.
-         */
-        fun migrateBrandCategoryIcons(db: SupportSQLiteDatabase) {
+        private fun runBrandCategoryIconUpdates(db: SupportSQLiteDatabase) {
             for ((name, brandKey) in brandNamesToKey) {
                 db.execSQL(
                     "UPDATE $CATEGORIES SET icon = ? WHERE LOWER(TRIM(name)) = ? AND icon != ?",
                     arrayOf<Any>(brandKey, name, brandKey),
+                )
+            }
+        }
+
+        /**
+         * Version 7: updates categories whose names match known services/brands to use their authentic brand icon key.
+         */
+        fun migrateBrandCategoryIcons(db: SupportSQLiteDatabase) {
+            db.transaction { runBrandCategoryIconUpdates(this) }
+        }
+
+        /**
+         * Runs [migrateBrandCategoryIcons] at most once per database, recording [META_BRAND_ICONS_MIGRATED] in [META]
+         * inside the same transaction so subsequent opens execute zero category `UPDATE`s.
+         */
+        private fun migrateBrandCategoryIconsIfNeeded(db: SupportSQLiteDatabase) {
+            if (db.isReadOnly) return
+            val alreadyMigrated = runCatching {
+                db.rawQuery(
+                    "SELECT value FROM $META WHERE key = ?",
+                    arrayOf(META_BRAND_ICONS_MIGRATED),
+                ).use { cursor -> cursor.moveToFirst() && cursor.getString(0) == "1" }
+            }.getOrNull()
+            if (alreadyMigrated == true) return
+            if (alreadyMigrated == null) {
+                runCatching { migrateBrandCategoryIcons(db) }
+                return
+            }
+            db.transaction {
+                runBrandCategoryIconUpdates(this)
+                execSQL(
+                    "INSERT OR REPLACE INTO $META (key, value) VALUES (?, ?)",
+                    arrayOf<Any>(META_BRAND_ICONS_MIGRATED, "1"),
                 )
             }
         }

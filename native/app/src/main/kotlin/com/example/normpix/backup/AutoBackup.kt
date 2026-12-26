@@ -9,6 +9,8 @@ import com.example.normpix.wallet.KeystoreKeyProvider
 import com.example.normpix.wallet.StoredCard
 import com.example.normpix.wallet.passes.PassesState
 import com.example.normpix.wallet.passes.StoredPass
+import com.example.normpix.wallet.vault.IdentitiesState
+import com.example.normpix.wallet.vault.StoredIdentity
 import com.example.normpix.wallet.VaultKeyProvider
 import java.io.File
 import java.io.FileNotFoundException
@@ -110,6 +112,17 @@ interface AutoBackupData {
     /** Everything an app backup carries, as of [now]; [cardsFile] is the saved cards already locked, or null to leave them out. */
     suspend fun gather(now: LocalDateTime, cardsFile: String?): AppBackupExporter.Source
 
+    /**
+     * Everything an app backup carries, optionally streaming encrypted ID photos & scans ([vaultMediaNames]) via [vaultLocker]
+     * into `app/vault.locked`. Defaults to the 2-arg [gather] so test doubles stay source-compatible.
+     */
+    suspend fun gather(
+        now: LocalDateTime,
+        cardsFile: String?,
+        vaultMediaNames: List<String>,
+        vaultLocker: LockedFile.Locker?,
+    ): AppBackupExporter.Source = gather(now, cardsFile)
+
     /** Writes [source] into [out] as the backup zip. */
     fun write(out: OutputStream, source: AppBackupExporter.Source)
 
@@ -118,6 +131,9 @@ interface AutoBackupData {
 
     /** The loyalty and gift cards, which go in the same locked file as the cards; none when there are none or they can't be read. */
     suspend fun passes(): List<StoredPass> = emptyList()
+
+    /** The identity cards and scanned documents, which go in the same locked file as the cards; none when there are none or unreadable. */
+    suspend fun identities(): List<StoredIdentity> = emptyList()
 }
 
 /** The data of [container] - the app's own, the real one (see [AppContainer.isSampleData]) - as an automatic backup reads it. */
@@ -127,6 +143,13 @@ class ContainerBackupData(context: Context, private val container: AppContainer)
     override val isSampleData: Boolean get() = container.isSampleData
 
     override suspend fun gather(now: LocalDateTime, cardsFile: String?): AppBackupExporter.Source = exporter.gather(now, cardsFile)
+
+    override suspend fun gather(
+        now: LocalDateTime,
+        cardsFile: String?,
+        vaultMediaNames: List<String>,
+        vaultLocker: LockedFile.Locker?,
+    ): AppBackupExporter.Source = exporter.gather(now, cardsFile, vaultMediaNames, vaultLocker)
 
     override fun write(out: OutputStream, source: AppBackupExporter.Source) {
         exporter.write(out, source)
@@ -143,6 +166,12 @@ class ContainerBackupData(context: Context, private val container: AppContainer)
         val passes = container.passes
         if (passes.state.value !is PassesState.Ready) passes.load()
         return (passes.state.value as? PassesState.Ready)?.passes.orEmpty()
+    }
+
+    override suspend fun identities(): List<StoredIdentity> {
+        val identities = container.identities
+        if (identities.state.value !is IdentitiesState.Ready) identities.load()
+        return (identities.state.value as? IdentitiesState.Ready)?.identities.orEmpty()
     }
 }
 
@@ -292,21 +321,64 @@ class AutoBackupService(
         val at = LocalDateTime.now(clock)
         var cardsLeftOut = false
         val cardsFile: String?
+        val vaultMediaNames: List<String>
+        val vaultLocker: LockedFile.Locker?
         val locker: LockedFile.Locker
         try {
-            cardsFile = if (prefs.autoBackupCards) {
-                val cards = data.cards()
-                // The loyalty and gift cards go in the same locked file (2026-11-19); with none, it is as it always was.
-                val passes = data.passes()
-                when {
-                    cards == null -> {
-                        cardsLeftOut = true
-                        null
+            val identities = if (prefs.autoBackupCards || prefs.autoBackupVault) data.identities() else emptyList()
+            cardsFile = when {
+                prefs.autoBackupCards -> {
+                    val cards = data.cards()
+                    // The loyalty/gift cards and identity records go in the same locked file; with none, it is as it always was.
+                    val passes = data.passes()
+                    when {
+                        cards == null -> {
+                            cardsLeftOut = true
+                            if (passes.isEmpty() && identities.isEmpty()) {
+                                null
+                            } else {
+                                CardsTransfer.encode(
+                                    emptyList(),
+                                    password,
+                                    exportedAt = at,
+                                    iterations = iterations,
+                                    passes = passes,
+                                    identities = identities,
+                                )
+                            }
+                        }
+                        cards.isEmpty() && passes.isEmpty() && identities.isEmpty() -> null
+                        // Locked with the backup's password, as the cards in a locked manual backup are.
+                        else -> CardsTransfer.encode(
+                            cards,
+                            password,
+                            exportedAt = at,
+                            iterations = iterations,
+                            passes = passes,
+                            identities = identities,
+                        )
                     }
-                    cards.isEmpty() && passes.isEmpty() -> null
-                    // Locked with the backup's password, as the cards in a locked manual backup are.
-                    else -> CardsTransfer.encode(cards, password, exportedAt = at, iterations = iterations, passes = passes)
                 }
+                prefs.autoBackupVault && identities.isNotEmpty() -> {
+                    // Carry identity metadata beside encrypted ID media even when payment cards are left out.
+                    CardsTransfer.encode(
+                        emptyList(),
+                        password,
+                        exportedAt = at,
+                        iterations = iterations,
+                        identities = identities,
+                    )
+                }
+                else -> null
+            }
+            vaultMediaNames = if (prefs.autoBackupVault) {
+                identities.flatMap { it.allMediaNames }.distinct()
+            } else {
+                emptyList()
+            }
+            // Dedicated Locker with a fresh salt so numbered STREAM nonces are never reused across files.
+            vaultLocker = if (vaultMediaNames.isNotEmpty()) {
+                LockedFile.locker(password, iterations = iterations)
             } else {
                 null
             }
@@ -320,7 +392,7 @@ class AutoBackupService(
         }
 
         val source = try {
-            data.gather(at, cardsFile)
+            data.gather(at, cardsFile, vaultMediaNames, vaultLocker)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

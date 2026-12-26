@@ -31,10 +31,13 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.normpix.finance.domain.AccountKind
+import com.example.normpix.finance.domain.EmiCommitment
 import com.example.normpix.finance.domain.RecurrenceFrequency
 import com.example.normpix.finance.domain.RepeatSuggestion
 import com.example.normpix.finance.domain.RepeatingCost
 import com.example.normpix.finance.domain.RepeatingCosts
+import com.example.normpix.finance.domain.emiCommitments
 import com.example.normpix.finance.domain.repeatingCosts
 import com.example.normpix.navigation.LocalNavigator
 import com.example.normpix.ui.components.AppEmptyState
@@ -43,6 +46,7 @@ import com.example.normpix.ui.components.AppLoadingState
 import com.example.normpix.ui.components.AppSubPage
 import com.example.normpix.ui.components.BannerFigure
 import com.example.normpix.ui.components.Icon
+import com.example.normpix.ui.components.LeadingIcon
 import com.example.normpix.ui.components.ListSection
 import com.example.normpix.ui.components.ListSegment
 import com.example.normpix.ui.components.SectionSubheader
@@ -50,6 +54,7 @@ import com.example.normpix.ui.components.SplitStatBanner
 import com.example.normpix.ui.theme.AppIconSizes
 import com.example.normpix.ui.theme.AppLayout
 import com.example.normpix.ui.theme.AppSpacing
+import java.time.LocalDate
 
 /*
  * What the payments that repeat cost, and the ones that look like they should (2026-11-14): on Plans > Recurring, a banner with a
@@ -155,8 +160,10 @@ private fun RepeatSuggestionCard(suggestion: RepeatSuggestion) {
 @Composable
 fun RepeatingCostsPage() {
     val navigator = LocalNavigator.current
+    val finance = rememberFinanceState()
     val actions = rememberFinanceActions()
     val rules by rememberFinanceQuery(Unit) { recurringRules() }
+    val today = finance.asOf?.toLocalDate()?.minusDays(1) ?: LocalDate.now()
     AppSubPage(title = "Repeating costs", onBack = navigator::back, maxWidth = AppLayout.maxListWidth) {
         item {
             Column(Modifier.padding(AppSpacing.page)) {
@@ -165,7 +172,9 @@ fun RepeatingCostsPage() {
                     is AsyncValue.Failure -> AppErrorState(title = "Couldn't load this", message = "Your data is safe on this device. Try again.")
                     is AsyncValue.Data -> {
                         val costs = repeatingCosts(value.value)
-                        if (costs.active.isEmpty() && costs.paused.isEmpty()) {
+                        val emis = emiCommitments(value.value, finance.accounts, finance.balances, today)
+                        val hasExpenses = costs.active.isNotEmpty() || costs.paused.isNotEmpty()
+                        if (!hasExpenses && emis.isEmpty) {
                             AppEmptyState(
                                 icon = Icons.Outlined.EventRepeat,
                                 title = "No repeating costs",
@@ -175,23 +184,48 @@ fun RepeatingCostsPage() {
                                 onAction = actions::addRecurring,
                             )
                         } else {
-                            RepeatingCostsBanner(costs)
-                            Spacer(Modifier.height(AppSpacing.sm))
-                            if (costs.active.isNotEmpty()) {
-                                ListSection(
-                                    title = "Biggest first",
-                                    footer = "A month is the year's cost divided by 12. Income and transfers, such as a card bill paid from the bank, are not counted.",
-                                ) {
-                                    for (cost in costs.active) item { CostRow(cost) }
+                            if (hasExpenses) {
+                                RepeatingCostsBanner(costs)
+                                Spacer(Modifier.height(AppSpacing.sm))
+                                if (costs.active.isNotEmpty()) {
+                                    ListSection(
+                                        title = "Biggest first",
+                                        footer = "A month is the year's cost divided by 12. Income and transfers, such as a card bill paid from the bank, are not counted.",
+                                    ) {
+                                        for (cost in costs.active) item { CostRow(cost) }
+                                    }
+                                }
+                                if (costs.paused.isNotEmpty()) {
+                                    ListSection(
+                                        modifier = Modifier.padding(top = AppSpacing.lg),
+                                        title = "Paused",
+                                        footer = "A paused payment isn't recorded and costs nothing until you resume it. Nothing is deleted.",
+                                    ) {
+                                        for (cost in costs.paused) item { CostRow(cost) }
+                                    }
                                 }
                             }
-                            if (costs.paused.isNotEmpty()) {
+                            if (!emis.isEmpty) {
+                                val money = finance.money
+                                val intro = if (emis.active.isNotEmpty()) {
+                                    "${money.format(emis.perMonth)} a month · ${money.format(emis.perYear)} over the next 12 months"
+                                } else {
+                                    null
+                                }
+                                val hasTax = emis.active.any { it.estimatedTax > 0L } || emis.paused.any { it.estimatedTax > 0L }
+                                val footer = if (hasTax) {
+                                    "Loan and EMI repayments stay separate from repeating expenses. Figures include estimated interest GST and stop once each plan is paid off."
+                                } else {
+                                    "Loan and EMI repayments stay separate from repeating expenses. 12-month totals stop once each plan is paid off."
+                                }
                                 ListSection(
-                                    modifier = Modifier.padding(top = AppSpacing.lg),
-                                    title = "Paused",
-                                    footer = "A paused payment isn't recorded and costs nothing until you resume it. Nothing is deleted.",
+                                    modifier = if (hasExpenses) Modifier.padding(top = AppSpacing.lg) else Modifier,
+                                    title = "Loans & EMIs",
+                                    intro = intro,
+                                    footer = footer,
                                 ) {
-                                    for (cost in costs.paused) item { CostRow(cost) }
+                                    for (emi in emis.active) item { EmiCommitmentRow(emi) }
+                                    for (emi in emis.paused) item { EmiCommitmentRow(emi) }
                                 }
                             }
                         }
@@ -199,6 +233,76 @@ fun RepeatingCostsPage() {
                 }
             }
         }
+    }
+}
+
+/** One repeating loan or EMI commitment: its avatar, name, funding account and remaining months, next due date, monthly outflow, and pause switch. */
+@Composable
+private fun EmiCommitmentRow(emi: EmiCommitment) {
+    val finance = rememberFinanceState()
+    val actions = rememberFinanceActions()
+    val scheme = MaterialTheme.colorScheme
+    val rule = emi.rule
+    val paused = !rule.active
+    val title = emi.loan.name
+    val category = finance.category(emi.loan.loan?.categoryId)
+    val fromAccount = finance.account(rule.accountId)
+    val money = finance.money
+    val perMonth = money.format(emi.perMonth)
+    val remaining = emi.remainingMonths?.let { count -> if (count == 1) "1 month left" else "$count months left" }
+    val details = buildList {
+        fromAccount?.let { add("From ${it.name}") }
+        remaining?.let { add(it) }
+        if (emi.estimatedTax > 0L) add("incl. est. GST")
+    }.joinToString(" · ").ifEmpty { scheduleLabel(rule.frequency, rule.interval) }
+    val status = if (paused) "Paused" else "Next ${shortDate(rule.nextDate)}"
+    val spoken = "$title, $details, $perMonth a month, ${money.format(emi.perYear)} over the next 12 months, $status"
+    Row(Modifier.fillMaxWidth().alpha(if (paused) PAUSED_ALPHA else 1f), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .weight(1f)
+                .clickable(onClickLabel = "Edit $title", role = Role.Button) { rule.id?.let(actions::editRecurring) }
+                .semantics(mergeDescendants = true) { contentDescription = spoken }
+                .padding(start = AppSpacing.lg, top = AppSpacing.md, bottom = AppSpacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (category != null) {
+                CategoryAvatar(category, payee = title)
+            } else {
+                LeadingIcon(AccountKind.Loan.icon)
+            }
+            Spacer(Modifier.width(AppSpacing.md))
+            val roomy = LocalDensity.current.fontScale > HERO_STATS_STACK_SCALE
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(details, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                Text(status, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                if (roomy) {
+                    Text(
+                        "$perMonth a month",
+                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = TABULAR_FIGURES),
+                        modifier = Modifier.padding(top = AppSpacing.xs),
+                    )
+                }
+            }
+            if (!roomy) {
+                Spacer(Modifier.width(AppSpacing.sm))
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(perMonth, style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = TABULAR_FIGURES), maxLines = 1)
+                    Text("a month", style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                }
+            }
+        }
+        Switch(
+            checked = !paused,
+            onCheckedChange = { on -> actions.setRecurringPaused(rule, paused = !on) },
+            modifier = Modifier.padding(start = AppSpacing.sm, end = AppSpacing.lg).semantics { contentDescription = "Active: $title" },
+            thumbContent = if (!paused) {
+                { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(SwitchDefaults.IconSize)) }
+            } else {
+                null
+            },
+        )
     }
 }
 

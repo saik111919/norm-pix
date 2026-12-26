@@ -156,7 +156,10 @@ internal object PaytmReceipt : PaymentAppReceipt {
         fun isStatus(row: ReceiptRow) = row.has(paidTitle) || row.has(receivedTitle) || ReceiptLayout(listOf(row)).status() != SharedStatus.Unknown
         val anchor = head.indexOfLast { isAmount(it) || isStatus(it) }
         if (anchor < 0) return null
-        val text = head.drop(anchor + 1).take(MESSAGE_ROWS).mapNotNull { row ->
+        val text = head.drop(anchor + 1).take(MESSAGE_ROWS).takeWhile { row ->
+            ReceiptWords.debitedFrom.after(row.text) == null && ReceiptWords.creditedTo.after(row.text) == null &&
+                SharedTransactionParser.maskedNumbers(row.text).isEmpty()
+        }.mapNotNull { row ->
             row.cells.map { bubbleIcon.replaceFirst(it.text.trim(), "") }.filter { it.count(Char::isLetterOrDigit) >= 2 }
                 .joinToString(" ").takeIf { it.isNotEmpty() }
         }.joinToString(" ")

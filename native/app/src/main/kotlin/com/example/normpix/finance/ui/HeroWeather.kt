@@ -7,13 +7,12 @@ import android.os.PowerManager
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -32,6 +31,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import com.example.normpix.finance.domain.BudgetHealth
 import com.example.normpix.navigation.LocalAppContainer
+import com.example.normpix.navigation.LocalTabVisible
+import com.example.normpix.settings.AppPrefsState
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.ui.components.LocalLiveMotion
 import com.example.normpix.ui.components.rememberLiveClock
 import com.example.normpix.ui.theme.rememberReducedMotion
@@ -94,8 +96,9 @@ internal class HeroWeatherClock(
 
 @Composable
 internal fun rememberHeroWeatherClock(): HeroWeatherClock {
-    val prefs by LocalAppContainer.current.preferences.state.collectAsState()
+    val enabled by LocalAppContainer.current.preferences.collectPreference(AppPrefsState::heroWeather)
     val live = LocalLiveMotion.current
+    val visible = LocalTabVisible.current
     val reduced = rememberReducedMotion()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val resumed = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
@@ -103,12 +106,12 @@ internal fun rememberHeroWeatherClock(): HeroWeatherClock {
     // Read again whenever the screen comes back, which is when Battery Saver may have changed.
     val saving = remember(resumed) { context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true }
     var onScreen by remember { mutableStateOf(false) }
-    val running = live && prefs.heroWeather && !reduced && resumed && !saving && onScreen
+    val running = live && enabled && visible && !reduced && resumed && !saving && onScreen
     val time = rememberLiveClock(running)
     val positioned = Modifier.onGloballyPositioned { coordinates ->
         onScreen = coordinates.isAttached && coordinates.boundsInWindow().height > 0f
     }
-    return HeroWeatherClock(time, running, prefs.heroWeather, positioned)
+    return HeroWeatherClock(time, running, enabled, positioned)
 }
 
 /** A fixed random number in 0..1 for particle [i]'s [k]th property: the same every frame, so nothing needs keeping. */
@@ -126,13 +129,18 @@ private fun loop(x: Float): Float = x - floor(x)
  * (rain, the shimmer) is in [ink], the card's content colour. Read in the draw phase only, so a frame of it recomposes nothing; the
  * card's shape clips it.
  */
-internal fun Modifier.heroWeather(weather: HeroWeather, ink: Color, time: () -> Float): Modifier = drawBehind {
-    val t = time()
-    when (weather) {
-        HeroWeather.Snow -> snow(t, Light)
-        HeroWeather.Clear -> sun(t, Light)
-        HeroWeather.Heat -> heat(t, glow = Light, ink = ink)
-        HeroWeather.Rain -> rain(t, ink)
+internal fun Modifier.heroWeather(weather: HeroWeather, ink: Color, time: () -> Float): Modifier = drawWithCache {
+    // Reused across every 30 fps frame so Heat never allocates a Path or Stroke per tick.
+    val heatPath = if (weather == HeroWeather.Heat) Path() else null
+    val heatStroke = if (weather == HeroWeather.Heat) Stroke(width = 1.2f * density, cap = StrokeCap.Round) else null
+    onDrawBehind {
+        val t = time()
+        when (weather) {
+            HeroWeather.Snow -> snow(t, Light)
+            HeroWeather.Clear -> sun(t, Light)
+            HeroWeather.Heat -> heat(t, glow = Light, ink = ink, path = heatPath!!, stroke = heatStroke!!)
+            HeroWeather.Rain -> rain(t, ink)
+        }
     }
 }
 
@@ -175,7 +183,7 @@ private fun DrawScope.sun(t: Float, ink: Color) {
     }
 }
 
-private fun DrawScope.heat(t: Float, glow: Color, ink: Color) {
+private fun DrawScope.heat(t: Float, glow: Color, ink: Color, path: Path, stroke: Stroke) {
     val w = size.width
     val h = size.height
     // A warm haze rising off the bottom edge, pulsing.
@@ -183,8 +191,6 @@ private fun DrawScope.heat(t: Float, glow: Color, ink: Color) {
     val strength = 0.12f + 0.05f * sin(t * 0.9f)
     drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = strength * 1.6f), Color.Transparent), base, w * 0.85f), w * 0.85f, base)
     // Shimmer: wavy lines that rise and fade.
-    val path = Path()
-    val stroke = Stroke(width = 1.2f * density, cap = StrokeCap.Round)
     for (k in 0 until 4) {
         val rise = loop(t * 0.14f + k / 4f)
         val y = h * (1f - rise)

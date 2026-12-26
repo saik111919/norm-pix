@@ -26,6 +26,8 @@ class AppBackupPlan internal constructor(
     /** Entries of the settings and the reminders that couldn't be read, and are left out. */
     val skippedSettings: Int,
     val skippedReminders: Int,
+    /** Encrypted `app/vault.locked` staged for streaming decrypt on restore; null when absent. */
+    val vaultFile: File? = null,
 ) {
     /** The user's name, emoji or photo are in the backup. */
     val hasProfile: Boolean get() = settings != null && (profilePhotos.isNotEmpty() || settings.keys.any { it in PROFILE_KEYS })
@@ -42,6 +44,7 @@ class AppBackupPlan internal constructor(
             if (hasProfile) add(BackupPart.Profile)
             if (hasFont) add(BackupPart.Font)
             if (cardsFile != null) add(BackupPart.Cards)
+            if (vaultFile != null) add(BackupPart.Vault)
         }
 }
 
@@ -87,6 +90,7 @@ object AppBackupReader {
                 cardsFile = cards,
                 skippedSettings = settings?.skipped ?: 0,
                 skippedReminders = reminders?.skipped ?: 0,
+                vaultFile = app.vaultFile,
             ),
         )
     }

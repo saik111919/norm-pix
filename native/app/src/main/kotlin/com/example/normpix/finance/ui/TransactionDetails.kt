@@ -20,9 +20,14 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.NotificationAdd
+import androidx.compose.material.icons.outlined.Payments
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import com.example.normpix.ui.components.Icon
 import androidx.compose.material3.MaterialTheme
@@ -47,8 +52,13 @@ import com.example.normpix.finance.domain.TransactionType
 import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.ui.components.ConnectedButtonGroup
 import com.example.normpix.ui.components.GroupButton
+import com.example.normpix.ui.components.LeadingIcon
+import com.example.normpix.ui.components.ListRow
+import com.example.normpix.ui.components.ListSegment
 import com.example.normpix.ui.components.LocalOverlays
 import com.example.normpix.ui.components.solidColorScheme
+import com.example.normpix.ui.theme.AppIconSizes
+import com.example.normpix.ui.theme.AppLayout
 import com.example.normpix.ui.theme.AppSpacing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -79,6 +89,10 @@ fun TransactionDetailsSheet(
      * split, Unsplit and Delete (which deletes every part).
      */
     parts: List<FinanceTransaction> = emptyList(),
+    /** Opens the child EMI sub-loan page for a financed purchase; null shows the row without navigation. */
+    onOpenSubLoan: ((Long) -> Unit)? = null,
+    /** Converts an ordinary expense into an EMI plan; null hides the button. */
+    onConvertToEmi: (() -> Unit)? = null,
     onAction: (DetailAction?) -> Unit,
 ) {
     val finance = rememberFinanceState()
@@ -122,6 +136,36 @@ fun TransactionDetailsSheet(
         if (tags.isNotEmpty()) {
             Spacer(Modifier.height(AppSpacing.md))
             TagChips(tags, onOpen = { tag -> tag.id?.let { id -> onTag?.invoke(id) } })
+        }
+        val subLoanId = transaction.financedByAccountId
+        if (subLoanId != null) {
+            val subLoan = finance.account(subLoanId)
+            val subLoanName = subLoan?.name ?: "EMI plan"
+            val owed = outstandingOf(finance.balanceOf(subLoanId))
+            val emiSupporting = if (owed > 0L) {
+                "${finance.money.format(owed)} remaining · View EMI schedule"
+            } else {
+                "Paid off · View EMI history"
+            }
+            Spacer(Modifier.height(AppSpacing.md))
+            ListSegment(color = scheme.surfaceContainerHigh) {
+                ListRow(
+                    overline = "On EMI",
+                    overlineColor = scheme.primary,
+                    headline = "Financed on EMI · $subLoanName",
+                    supporting = emiSupporting,
+                    leading = { LeadingIcon(Icons.Outlined.Payments) },
+                    trailing = if (onOpenSubLoan != null) {
+                        { Icon(Icons.Rounded.ChevronRight, contentDescription = null) }
+                    } else {
+                        null
+                    },
+                    onClick = onOpenSubLoan?.let { open -> { open(subLoanId) } },
+                    modifier = Modifier.semantics(mergeDescendants = true) {
+                        contentDescription = "On EMI, Financed on EMI, $subLoanName, $emiSupporting"
+                    },
+                )
+            }
         }
         Spacer(Modifier.height(AppSpacing.lg))
         Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm)) {
@@ -170,6 +214,17 @@ fun TransactionDetailsSheet(
             },
             modifier = Modifier.fillMaxWidth(),
         )
+        if (transaction.type == TransactionType.Expense && transaction.financedByAccountId == null && onConvertToEmi != null) {
+            Spacer(Modifier.height(AppSpacing.sm))
+            OutlinedButton(
+                onClick = onConvertToEmi,
+                modifier = Modifier.fillMaxWidth().heightIn(min = AppLayout.minTouchTarget),
+            ) {
+                Icon(Icons.Outlined.Payments, contentDescription = null, modifier = Modifier.size(AppIconSizes.md))
+                Spacer(Modifier.width(AppSpacing.sm))
+                Text("Convert to EMI", textAlign = TextAlign.Center, maxLines = 2)
+            }
+        }
     }
 }
 

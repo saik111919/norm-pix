@@ -139,14 +139,14 @@ class SharedTransactionImportTest {
         }
         val picture = PhoneReceipts.picture(PhoneReceipts.phonePeTen)
         val draft = assertIs<SharedTextReading.Draft>(PaymentAppReceipts.read("", picture, CurrencySpec.INR, now.toLocalDate())).draft
-        val prefill = runBlocking { SharedTransactionImport.prefill(draft, picture.text, finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(draft, picture.text, finance.state.value.toImportContext(), repository, now) }
         assertEquals(hdfc.id, prefill.accountId)
         assertEquals("PhonePe", prefill.app)
         assertTrue(prefill.notices.any { it.text == "Read as a PhonePe receipt." && !it.attention })
 
         // Without the digits on any account, the Axis account is still not taken for it.
         runBlocking { finance.saveAccount(hdfc.copy(numberEnding = null)) }
-        val unmatched = runBlocking { SharedTransactionImport.prefill(draft, picture.text, finance.state.value, repository, now) }
+        val unmatched = runBlocking { SharedTransactionImport.prefill(draft, picture.text, finance.state.value.toImportContext(), repository, now) }
         assertNull(unmatched.accountId)
     }
 
@@ -205,7 +205,7 @@ class SharedTransactionImportTest {
             counterparty = "HDFC Bank Credit Card",
             reference = "123456789012",
         )
-        val prefill = runBlocking { SharedTransactionImport.prefill(draft, "Paid to HDFC Bank Credit Card", finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(draft, "Paid to HDFC Bank Credit Card", finance.state.value.toImportContext(), repository, now) }
 
         assertEquals(TransactionType.Transfer, prefill.type)
         assertEquals(card.id, prefill.toAccountId)
@@ -219,7 +219,7 @@ class SharedTransactionImportTest {
     fun `without a card of the user's it stays an expense`() {
         account("SBI Savings", AccountKind.Bank, "sbi")
         val draft = ParsedTransactionDraft(amount = 567_930, type = TransactionType.Expense, counterparty = "HDFC Bank Credit Card")
-        val prefill = runBlocking { SharedTransactionImport.prefill(draft, "Paid to HDFC Bank Credit Card", finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(draft, "Paid to HDFC Bank Credit Card", finance.state.value.toImportContext(), repository, now) }
 
         assertEquals(TransactionType.Expense, prefill.type)
         assertNull(prefill.toAccountId)
@@ -233,7 +233,7 @@ class SharedTransactionImportTest {
         val food = category("Food & dining")
         expense(9_900, now.minusDays(20), "SWIGGY", categoryId = food.id!!)
         val text = "Sent Rs.250.00\nFrom HDFC Bank A/C *1234\nTo SWIGGY\nOn 10/10/26\nRef 428312345678"
-        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now) }
 
         assertEquals(TransactionType.Expense, prefill.type)
         assertEquals(25_000L, prefill.amount)
@@ -256,13 +256,13 @@ class SharedTransactionImportTest {
     @Test
     fun `a merchant the user hasn't filed yet gets the category the app knows for it`() {
         val text = "₹250 paid to Swiggy on 10-10-26"
-        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now) }
         assertEquals(category("Swiggy").id, prefill.categoryId)
         assertTrue(ShareNotice("Category picked for Swiggy. Change it if it doesn't fit.") in prefill.notices)
 
         // The user's own filing of the payee wins over the app's table.
         expense(9_900, now.minusDays(3), "Swiggy", categoryId = category("Shopping").id!!)
-        val again = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now) }
+        val again = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now) }
         assertEquals(category("Shopping").id, again.categoryId)
         assertTrue(ShareNotice("Category from your last payment to Swiggy.") in again.notices)
     }
@@ -270,7 +270,7 @@ class SharedTransactionImportTest {
     @Test
     fun `money received gets no category from the table`() {
         val text = "Swiggy sent you ₹250 on 10-10-26"
-        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now) }
         assertEquals(TransactionType.Income, prefill.type)
         assertNull(prefill.categoryId)
     }
@@ -279,7 +279,7 @@ class SharedTransactionImportTest {
     fun `prefill warns about a payment already recorded`() {
         expense(25_000, LocalDateTime.of(2026, 10, 10, 9, 0), "SWIGGY", note = "Ref 428312345678")
         val text = "Sent Rs.250.00 To SWIGGY On 10/10/26 Ref 428312345678"
-        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now) }
+        val prefill = runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now) }
         val first = prefill.notices.first()
         assertTrue(first.attention)
         assertEquals("You may have recorded this already: an expense of ₹250.00 to SWIGGY on 10 Oct at 9:00 AM.", first.text)
@@ -329,7 +329,7 @@ class SharedTransactionImportTest {
         "PhonePe Transaction ID\nT2610051134004403220212\nDebited from\nXXXXXXXXXX3588\nUTR: 225197484310\nPowered by\nUPI AXIS BANK\nZ10\n10"
 
     private fun prefillOf(text: String, cards: List<com.example.normpix.wallet.StoredCard> = emptyList()) =
-        runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value, repository, now, cards) }
+        runBlocking { SharedTransactionImport.prefill(parse(text), text, finance.state.value.toImportContext(), repository, now, cards) }
 
     @Test
     fun `the digits a receipt shows put it on the account that has them`() {

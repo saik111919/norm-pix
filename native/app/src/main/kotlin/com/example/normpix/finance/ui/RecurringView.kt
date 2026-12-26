@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import com.example.normpix.finance.data.repeatSuggestions
 import com.example.normpix.finance.domain.RecurringRule
 import com.example.normpix.finance.domain.TransactionType
+import com.example.normpix.finance.domain.loanOutlook
 import com.example.normpix.finance.domain.repeatingCosts
 import com.example.normpix.finance.domain.upcomingOccurrences
 import com.example.normpix.navigation.LocalNavigator
@@ -121,6 +122,7 @@ private fun NextThirtyDays(rules: List<RecurringRule>) {
     var expense = 0L
     var income = 0L
     var count = 0
+    var transferCount = 0
     for (rule in rules) {
         // A daily rule has at most 31 occurrences in the window.
         for (date in upcomingOccurrences(rule, 32)) {
@@ -129,16 +131,17 @@ private fun NextThirtyDays(rules: List<RecurringRule>) {
             when (rule.type) {
                 TransactionType.Expense -> expense += rule.amount
                 TransactionType.Income -> income += rule.amount
-                TransactionType.Transfer -> Unit
+                TransactionType.Transfer -> transferCount++
             }
         }
     }
     ListSection(
         title = "Next 30 days",
-        footer = if (count == 0) {
-            "Nothing is due in the next 30 days."
-        } else {
-            "$count ${if (count == 1) "payment" else "payments"} due. Transfers aren't counted as spending or income."
+        footer = when {
+            count == 0 -> "Nothing is due in the next 30 days."
+            transferCount == 0 -> "$count ${if (count == 1) "payment" else "payments"} due."
+            transferCount == count -> "$count ${if (count == 1) "transfer or EMI" else "transfers or EMIs"} due. Transfers aren't counted as spending or income."
+            else -> "$count ${if (count == 1) "payment" else "payments"} due ($transferCount ${if (transferCount == 1) "transfer or EMI" else "transfers or EMIs"}). Transfers aren't counted as spending or income."
         },
     ) {
         item {
@@ -161,8 +164,17 @@ private fun RuleTile(rule: RecurringRule) {
     val isTransfer = rule.type == TransactionType.Transfer
     val category = finance.category(rule.categoryId)
     val account = finance.account(rule.accountId)
-    val to = finance.account(rule.toAccountId)
-    val title = rule.payee ?: if (isTransfer) "Transfer" else category?.name ?: "Uncategorized"
+    val target = finance.account(rule.toAccountId)
+    val subLoan = target?.takeIf { isTransfer && it.isSubLoan }
+    val subLoanTerms = subLoan?.loan
+    val subLoanRemaining = subLoan?.id?.let { maxOf(0L, -finance.balanceOf(it)) } ?: 0L
+    val subLoanParent = subLoanTerms?.parentAccountId?.let(finance::account) ?: account
+    val subLoanMonthsLeft = if (subLoanTerms != null && subLoanRemaining > 0L) {
+        loanOutlook(subLoanTerms, subLoanRemaining, 0)?.monthsLeft?.takeIf { it > 0 }
+    } else {
+        null
+    }
+    val title = rule.payee ?: if (isTransfer) (subLoan?.name ?: "Transfer") else category?.name ?: "Uncategorized"
     val schedule = scheduleLabel(rule.frequency, rule.interval)
     // Where it stands, in the place a transaction row puts its day: when it is next due, or that it is not going to be.
     val status = when {
@@ -177,8 +189,11 @@ private fun RuleTile(rule: RecurringRule) {
     // as well as the account (the account was what got cut off).
     val details = buildList {
         add(schedule + until)
-        if (isTransfer) {
-            add("${account?.name ?: "Unknown"} → ${to?.name ?: "Unknown"}")
+        if (subLoan != null) {
+            subLoanParent?.name?.let(::add)
+            add(if (subLoanMonthsLeft != null) "EMI · $subLoanMonthsLeft left" else "EMI")
+        } else if (isTransfer) {
+            add("${account?.name ?: "Unknown"} → ${target?.name ?: "Unknown"}")
         } else {
             add(account?.name ?: "Unknown account")
             finance.person(rule.personId)?.let { add("For ${it.name}") }

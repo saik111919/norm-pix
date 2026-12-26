@@ -80,14 +80,14 @@ import com.example.normpix.ui.theme.ArtworkColors
 // are that radius too; at the bill banner's 28 dp the card behind showed through the gap in a stack. Inner corners are small.
 private val BannerCornerOuter = AppRadius.lg
 private val BannerCornerInner = AppRadius.xs
-private val BannerTopShape = RoundedCornerShape(topStart = BannerCornerOuter, topEnd = BannerCornerOuter, bottomEnd = BannerCornerInner, bottomStart = BannerCornerInner)
-private val BannerBottomLeftShape = RoundedCornerShape(topStart = BannerCornerInner, topEnd = BannerCornerInner, bottomEnd = BannerCornerInner, bottomStart = BannerCornerOuter)
-private val BannerBottomRightShape = RoundedCornerShape(topStart = BannerCornerInner, topEnd = BannerCornerInner, bottomEnd = BannerCornerOuter, bottomStart = BannerCornerInner)
+internal val BannerTopShape = RoundedCornerShape(topStart = BannerCornerOuter, topEnd = BannerCornerOuter, bottomEnd = BannerCornerInner, bottomStart = BannerCornerInner)
+internal val BannerBottomLeftShape = RoundedCornerShape(topStart = BannerCornerInner, topEnd = BannerCornerInner, bottomEnd = BannerCornerInner, bottomStart = BannerCornerOuter)
+internal val BannerBottomRightShape = RoundedCornerShape(topStart = BannerCornerInner, topEnd = BannerCornerInner, bottomEnd = BannerCornerOuter, bottomStart = BannerCornerInner)
 
 /** One panel alone in the bottom row takes all of it: the card's own corners below, small ones where it meets the top panel. */
-private val BannerBottomShape = RoundedCornerShape(topStart = BannerCornerInner, topEnd = BannerCornerInner, bottomEnd = BannerCornerOuter, bottomStart = BannerCornerOuter)
+internal val BannerBottomShape = RoundedCornerShape(topStart = BannerCornerInner, topEnd = BannerCornerInner, bottomEnd = BannerCornerOuter, bottomStart = BannerCornerOuter)
 
-private val BannerSeam = 3.dp
+internal val BannerSeam = 3.dp
 
 /** [preferred] if it reads on [fill] at WCAG 4.5:1, else [fallback]. */
 internal fun readableOnTone(fill: Color, preferred: Color, fallback: Color): Color {
@@ -238,7 +238,8 @@ private fun BannerPanel(shape: Shape, container: Color, ink: Color, modifier: Mo
     ) { content() }
 }
 
-private fun Modifier.drawConcentricRings(ink: Color): Modifier = drawBehind {
+/** Three faint rings in the top right corner of a flat face (Banner & Tinted cards and category cards). */
+internal fun Modifier.drawConcentricRings(ink: Color): Modifier = drawBehind {
     val ringInk = ink.copy(alpha = 0.07f)
     val stroke = Stroke(1.dp.toPx())
     val center = Offset(size.width * 0.90f, size.height * 0.16f)
@@ -475,18 +476,17 @@ internal fun CardFrontBanner(
     }
 }
 
+/** Shared back face for the flat card designs (Banner & Tinted), differing only in [container] and [ink]. */
 @Composable
-internal fun CardBackBanner(
+private fun FlatCardBack(
     card: StoredCard,
     theme: BankBrandTheme,
     revealed: Boolean,
+    container: Color,
+    ink: Color,
     modifier: Modifier = Modifier,
     bottomInset: Dp = 0.dp,
 ) {
-    val container = MaterialTheme.colorScheme.secondaryContainer
-    val ink = MaterialTheme.colorScheme.onSecondaryContainer
-    val quiet = quietTone(ink, container)
-
     Box(
         modifier
             .fillMaxSize()
@@ -505,7 +505,7 @@ internal fun CardBackBanner(
                 Modifier
                     .fillMaxWidth()
                     .height(40.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                    .background(MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.85f)),
             )
             Spacer(Modifier.height(AppSpacing.lg))
             Row(Modifier.padding(horizontal = AppSpacing.lg)) {
@@ -520,7 +520,7 @@ internal fun CardBackBanner(
                 ) {
                     Text(
                         "AUTHORIZED SIGNATURE",
-                        style = TextStyle(color = quiet, fontSize = 7.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp),
+                        style = TextStyle(color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 7.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp),
                     )
                 }
                 Box(
@@ -536,7 +536,7 @@ internal fun CardBackBanner(
                         Text(
                             if (revealed) card.cvv else "\u2022".repeat(card.cvv.length),
                             style = TextStyle(
-                                color = ink,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontStyle = FontStyle.Italic,
                                 letterSpacing = 1.5.sp,
@@ -548,7 +548,7 @@ internal fun CardBackBanner(
                     } else {
                         Text(
                             "No CVV",
-                            style = TextStyle(color = quiet, fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic, fontSize = 10.sp),
+                            style = TextStyle(color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic, fontSize = 10.sp),
                             maxLines = 1,
                         )
                     }
@@ -572,6 +572,25 @@ internal fun CardBackBanner(
             }
         }
     }
+}
+
+@Composable
+internal fun CardBackBanner(
+    card: StoredCard,
+    theme: BankBrandTheme,
+    revealed: Boolean,
+    modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
+) {
+    FlatCardBack(
+        card = card,
+        theme = theme,
+        revealed = revealed,
+        container = MaterialTheme.colorScheme.secondaryContainer,
+        ink = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = modifier,
+        bottomInset = bottomInset,
+    )
 }
 
 @Composable
@@ -693,8 +712,8 @@ internal fun AccountFrontBanner(
                 horizontalArrangement = Arrangement.spacedBy(BannerSeam),
             ) {
                 // Two panels share the row; one alone takes all of it, with the card's own corners.
-                val creditUsed = data.creditUsed
-                if (showMeter && creditUsed != null) {
+                if (showMeter) {
+                    val creditUsed = data.creditUsed
                     BannerPanel(if (showFlags) BannerBottomLeftShape else BannerBottomShape, container, ink, Modifier.weight(1f).fillMaxHeight()) {
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -707,7 +726,7 @@ internal fun AccountFrontBanner(
                                 )
                                 Spacer(Modifier.width(AppSpacing.xs))
                                 Text(
-                                    "${(creditUsed * 100).toInt()}% used",
+                                    "${com.example.normpix.finance.domain.percentLabel(creditUsed.toDouble())} used",
                                     style = TextStyle(color = quiet, fontWeight = FontWeight.Medium, fontSize = 10.sp),
                                     maxLines = 1,
                                 )
@@ -759,7 +778,7 @@ fun CardPlateBanner(modifier: Modifier = Modifier) {
     Box(
         modifier
             .fillMaxSize()
-            .clip(BannerTopShape)
+            .clip(AppRadius.rLg)
             .background(container)
             .drawConcentricRings(ink)
             .drawWithContent {
@@ -859,7 +878,7 @@ internal fun CardFrontLedger(
 
             if (revealed) {
                 Text(
-                    card.cardNumber.chunked(4).joinToString("  "),
+                    groupDigits(card.cardNumber),
                     style = TextStyle(
                         color = onSurface,
                         fontWeight = FontWeight.SemiBold,
@@ -1165,7 +1184,7 @@ internal fun AccountFrontLedger(
                             maxLines = 1,
                         )
                         Text(
-                            "${(data.creditUsed * 100).toInt()}% used",
+                            "${com.example.normpix.finance.domain.percentLabel(data.creditUsed.toDouble())} used",
                             style = TextStyle(color = onSurfaceVariant, fontWeight = FontWeight.Medium, fontSize = 10.sp),
                             maxLines = 1,
                         )
@@ -1381,95 +1400,15 @@ internal fun CardBackTinted(
 ) {
     val base = MaterialTheme.colorScheme
     val tintedScheme = tintedCardScheme(theme)
-
-    val container = tintedScheme?.primaryContainer ?: base.primaryContainer
-    val ink = tintedScheme?.onPrimaryContainer ?: base.onPrimaryContainer
-    val quiet = quietTone(ink, container)
-
-    Box(
-        modifier
-            .fillMaxSize()
-            .clip(AppRadius.rLg)
-            .background(container)
-            .drawWithContent {
-                drawContent()
-                drawOutline(AppRadius.rLg.createOutline(size, layoutDirection, this), ink.copy(alpha = 0.15f), style = Stroke(2.dp.toPx()))
-            }
-            .padding(bottom = bottomInset),
-    ) {
-        Column(Modifier.fillMaxSize()) {
-            Spacer(Modifier.height(AppSpacing.xl))
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(40.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLowest),
-            )
-            Spacer(Modifier.height(AppSpacing.lg))
-            Row(Modifier.padding(horizontal = AppSpacing.lg)) {
-                Box(
-                    Modifier
-                        .weight(3f)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(topStart = AppRadius.xs, bottomStart = AppRadius.xs))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .padding(start = AppSpacing.sm),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Text(
-                        "AUTHORIZED SIGNATURE",
-                        style = TextStyle(color = quiet, fontSize = 7.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp),
-                    )
-                }
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(topEnd = AppRadius.xs, bottomEnd = AppRadius.xs))
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(topEnd = AppRadius.xs, bottomEnd = AppRadius.xs)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (card.hasCvv) {
-                        Text(
-                            if (revealed) card.cvv else "\u2022".repeat(card.cvv.length),
-                            style = TextStyle(
-                                color = ink,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontStyle = FontStyle.Italic,
-                                letterSpacing = 1.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp,
-                            ),
-                            maxLines = 1,
-                        )
-                    } else {
-                        Text(
-                            "No CVV",
-                            style = TextStyle(color = quiet, fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic, fontSize = 10.sp),
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(AppSpacing.lg),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    theme.displayName,
-                    style = TextStyle(color = ink, fontWeight = FontWeight.Bold, fontSize = 12.sp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-            }
-        }
-    }
+    FlatCardBack(
+        card = card,
+        theme = theme,
+        revealed = revealed,
+        container = tintedScheme?.primaryContainer ?: base.primaryContainer,
+        ink = tintedScheme?.onPrimaryContainer ?: base.onPrimaryContainer,
+        modifier = modifier,
+        bottomInset = bottomInset,
+    )
 }
 
 @Composable
@@ -1592,7 +1531,7 @@ internal fun AccountFrontTinted(
                             maxLines = 1,
                         )
                         Text(
-                            "${(data.creditUsed * 100).toInt()}% used",
+                            "${com.example.normpix.finance.domain.percentLabel(data.creditUsed.toDouble())} used",
                             style = TextStyle(color = quiet, fontWeight = FontWeight.Medium, fontSize = 10.sp),
                             maxLines = 1,
                         )

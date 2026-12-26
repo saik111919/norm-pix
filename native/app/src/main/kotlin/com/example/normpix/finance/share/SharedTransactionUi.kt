@@ -1,22 +1,30 @@
 package com.example.normpix.finance.share
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoveToInbox
 import com.example.normpix.ui.components.Icon
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -31,13 +39,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.example.normpix.finance.domain.MoneyFormatter
 import com.example.normpix.ui.components.RevealVisibility
-import com.example.normpix.finance.ui.TABULAR_FIGURES
+import com.example.normpix.ui.theme.TABULAR_FIGURES
 import com.example.normpix.ui.theme.AppIconSizes
+import com.example.normpix.ui.theme.AppLayout
 import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.ui.theme.StatusTone
 import com.example.normpix.ui.theme.resolve
+import java.time.LocalDateTime
 
 /*
  * A share is opened as a new-transaction draft by the quick add overlay (`quickadd/QuickAddHost.kt`, through `FinanceActions.addFromShare`),
@@ -64,6 +75,9 @@ fun SharedDraftNotice(
         "Check the details, then save. Nothing is saved until you do."
     },
     icon: ImageVector = Icons.Outlined.MoveToInbox,
+    /** Optional quiet action at the foot of the notice (e.g. "Save as new instead"). */
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     val text = MaterialTheme.typography
@@ -92,6 +106,144 @@ fun SharedDraftNotice(
                 }
             }
             if (!readText.isNullOrBlank()) ReadTextReveal(readText)
+            if (actionLabel != null && onAction != null) {
+                TextButton(
+                    onClick = onAction,
+                    contentPadding = PaddingValues(horizontal = 0.dp),
+                    modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                ) {
+                    Text(actionLabel)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Shown at the top of a shared-receipt draft when the payment matches an already-recorded transaction
+ * (such as an auto-recorded recurring bill without a receipt): lets the user attach the receipt in one
+ * tap when nothing financial changed, or open the existing entry in this sheet to review updates first.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ExistingEntryActionCard(
+    plan: ExistingEntryPlan,
+    money: MoneyFormatter,
+    now: LocalDateTime,
+    is24Hour: Boolean,
+    saving: Boolean,
+    onQuickAttach: () -> Unit,
+    onAttachPictureOnly: () -> Unit,
+    onReviewExisting: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val text = MaterialTheme.typography
+    val title = when {
+        plan.hasPicture && !plan.replacesPicture && plan.existing.recurringId != null -> "Recurring entry has no receipt"
+        plan.hasPicture && !plan.replacesPicture -> "Existing entry has no receipt"
+        plan.hasPicture && plan.replacesPicture -> "Existing entry already has a receipt"
+        plan.existing.recurringId != null -> "Matches your recurring entry"
+        else -> "Matches an existing entry"
+    }
+    val described = SharedTransactionImport.describe(plan.existing, money, now, is24Hour)
+        .replaceFirstChar { it.uppercase() }
+    val quietButtonColors = ButtonDefaults.textButtonColors(contentColor = scheme.onSecondaryContainer)
+
+    Surface(modifier.fillMaxWidth(), color = scheme.secondaryContainer, shape = AppRadius.rXl) {
+        Column(Modifier.padding(AppSpacing.lg)) {
+            Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
+                Icon(
+                    if (plan.hasPicture) Icons.Outlined.AttachFile else Icons.Outlined.Edit,
+                    contentDescription = null,
+                    tint = scheme.onSecondaryContainer,
+                    modifier = Modifier.padding(top = AppSpacing.xxs).size(AppIconSizes.lg),
+                )
+                Spacer(Modifier.width(AppSpacing.md))
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = text.titleSmall, color = scheme.onSecondaryContainer)
+                    Text(described, style = text.bodySmall, color = scheme.onSecondaryContainer)
+                }
+            }
+            if (plan.isSplit) {
+                Spacer(Modifier.height(AppSpacing.sm))
+                Text(
+                    if (plan.replacesPicture) {
+                        "Part of a split payment. Replacing its receipt updates all parts without changing their amounts."
+                    } else {
+                        "Part of a split payment. Only the receipt picture will be attached."
+                    },
+                    style = text.bodySmall,
+                    color = scheme.onSecondaryContainer,
+                )
+            } else if (plan.changes.isNotEmpty()) {
+                Spacer(Modifier.height(AppSpacing.sm))
+                for (change in plan.changes) {
+                    Text("• $change", style = text.bodySmall, color = scheme.onSecondaryContainer)
+                }
+            }
+            Spacer(Modifier.height(AppSpacing.md))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+            ) {
+                when {
+                    plan.canQuickAttach -> {
+                        Button(
+                            onClick = onQuickAttach,
+                            enabled = !saving,
+                            modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                        ) {
+                            Text(if (plan.isSplit) "Attach to split" else "Attach receipt")
+                        }
+                        if (!plan.isSplit) {
+                            TextButton(
+                                onClick = onReviewExisting,
+                                enabled = !saving,
+                                colors = quietButtonColors,
+                                modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                            ) {
+                                Text("Review first")
+                            }
+                        }
+                    }
+                    plan.hasPicture && !plan.replacesPicture && plan.needsReview -> {
+                        Button(
+                            onClick = onReviewExisting,
+                            enabled = !saving,
+                            modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                        ) {
+                            Text("Update existing")
+                        }
+                        TextButton(
+                            onClick = onAttachPictureOnly,
+                            enabled = !saving,
+                            colors = quietButtonColors,
+                            modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                        ) {
+                            Text("Attach picture only")
+                        }
+                    }
+                    plan.hasPicture && plan.replacesPicture -> {
+                        Button(
+                            onClick = onReviewExisting,
+                            enabled = !saving,
+                            modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                        ) {
+                            Text(if (plan.isSplit) "Replace split receipt" else "Replace receipt")
+                        }
+                    }
+                    else -> {
+                        Button(
+                            onClick = onReviewExisting,
+                            enabled = !saving,
+                            modifier = Modifier.heightIn(min = AppLayout.minTouchTarget),
+                        ) {
+                            Text("Update existing")
+                        }
+                    }
+                }
+            }
         }
     }
 }

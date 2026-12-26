@@ -58,7 +58,6 @@ import com.example.normpix.finance.domain.CurrencySpec
 import com.example.normpix.finance.domain.FinanceTransaction
 import com.example.normpix.finance.domain.MoneyFormatter
 import com.example.normpix.finance.domain.TransactionType
-import com.example.normpix.finance.domain.pathName
 import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.AppSpacing
 import com.example.normpix.ui.theme.StatusTone
@@ -91,7 +90,7 @@ fun TransactionTile(
         if (isTransfer) {
             add("${account?.name ?: "Unknown"} → ${to?.name ?: "Unknown"}")
         } else {
-            if (t.payee != null && category != null) add(finance.categories.pathName(category))
+            if (t.payee != null && category != null) add(finance.categoryPath(category))
             add(account?.name ?: "Unknown account")
             person?.let { add("For ${it.name}") }
         }
@@ -102,7 +101,8 @@ fun TransactionTile(
     val spoken = "${direction?.label ?: t.type.label}, $amountText, $title, ${spokenDetails.joinToString(", ")}" +
         (if (t.recurringId != null) ", recurring" else "") +
         // One part of a payment that was shared out between categories: its own row, its own category and amount.
-        (if (t.splitGroup != null) ", part of a split payment" else "")
+        (if (t.splitGroup != null) ", part of a split payment" else "") +
+        (if (t.financedByAccountId != null) ", on EMI" else "")
 
     LedgerRow(
         title = title,
@@ -117,6 +117,8 @@ fun TransactionTile(
         note = if (showDate) shortDate(t.occurredAt) else null,
         direction = direction,
         split = t.splitGroup != null,
+        onEmi = t.financedByAccountId != null,
+        money = finance.money,
     )
 }
 
@@ -145,8 +147,12 @@ internal fun LedgerRow(
     reminder: Boolean = false,
     /** It is one part of a split payment: a small "Split" chip leads its line of details. */
     split: Boolean = false,
+    /** It is financed on an EMI plan: a small "On EMI" chip leads its line of details. */
+    onEmi: Boolean = false,
+    /** Formatter for [amount]; callers that already read [rememberFinanceState] pass theirs to avoid a duplicate subscription. */
+    money: MoneyFormatter? = null,
 ) {
-    val finance = rememberFinanceState()
+    val resolvedMoney = money ?: rememberFinanceState().money
     // At large text a row gets room for a second line of its title and its details, instead of cutting them short.
     val roomy = LocalDensity.current.fontScale > HERO_STATS_STACK_SCALE
     ListItem(
@@ -169,6 +175,10 @@ internal fun LedgerRow(
                     SplitChip()
                     Spacer(Modifier.width(AppSpacing.xs))
                 }
+                if (onEmi) {
+                    EmiChip()
+                    Spacer(Modifier.width(AppSpacing.xs))
+                }
                 if (repeating) {
                     Icon(Icons.Rounded.Repeat, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(AppSpacing.xs))
@@ -183,7 +193,7 @@ internal fun LedgerRow(
         },
         trailingContent = {
             Column(horizontalAlignment = Alignment.End) {
-                TransactionAmount(type, amount, finance.money, style = MaterialTheme.typography.titleSmall, direction = direction)
+                TransactionAmount(type, amount, resolvedMoney, style = MaterialTheme.typography.titleSmall, direction = direction)
                 if (note != null) {
                     Text(
                         note,
@@ -207,6 +217,21 @@ internal fun SplitChip(modifier: Modifier = Modifier) {
         modifier = modifier
             .clip(AppRadius.rFull)
             .background(scheme.secondaryContainer)
+            .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xxs),
+    )
+}
+
+/** The small tonal "On EMI" tag on the row of a purchase financed on an EMI plan (the row's spoken words say it too). */
+@Composable
+internal fun EmiChip(modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Text(
+        "On EMI",
+        style = MaterialTheme.typography.labelSmall,
+        color = scheme.onTertiaryContainer,
+        modifier = modifier
+            .clip(AppRadius.rFull)
+            .background(scheme.tertiaryContainer)
             .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xxs),
     )
 }

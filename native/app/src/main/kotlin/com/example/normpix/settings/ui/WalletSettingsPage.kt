@@ -11,6 +11,7 @@ import androidx.compose.material.icons.outlined.ViewCarousel
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +72,10 @@ fun WalletSettingsPage() {
     /** A switch for what the vault may hold is being dealt with: it asks, deletes, and only then moves. */
     var switching by remember { mutableStateOf(false) }
     val cardsOn = prefs.walletCardsEnabled
+    // Loyalty and gift cards stay available even when Store cards is off.
+    val passesState by container.passes.state.collectAsState()
+    LaunchedEffect(container.passes) { if (passesState is com.example.normpix.wallet.passes.PassesState.Loading) container.passes.load() }
+    val hasPasses = (passesState as? com.example.normpix.wallet.passes.PassesState.Ready)?.passes?.isNotEmpty() == true
     // Sample data shows a stand-in vault: deleting from it would leave the real cards, so these switches wait until it is off.
     val sample = prefs.dummyDataEnabled
 
@@ -199,15 +204,26 @@ fun WalletSettingsPage() {
                         }
                     }
                 }
-                if (cardsOn) {
+                if (cardsOn || hasPasses) {
                     ListSection(
                         title = "Export and import",
-                        footer = "Your saved cards, and your loyalty and gift cards, apart from the finance backup. The file holds each card in full, so it is " +
-                            "always locked with a password you choose. Importing adds cards; any already saved are kept as they are" +
-                            if (prefs.cardCvvEnabled) "." else ", without their CVVs while Save CVV is off.",
+                        footer = if (cardsOn) {
+                            "Your saved cards, and your loyalty and gift cards, apart from the finance backup. The file holds each card in full, so it is " +
+                                "always locked with a password you choose. Importing adds cards; any already saved are kept as they are" +
+                                if (prefs.cardCvvEnabled) "." else ", without their CVVs while Save CVV is off."
+                        } else {
+                            "Your loyalty and gift cards, apart from the finance backup, locked with a password you choose. " +
+                                "Importing adds any loyalty and gift cards from a NormPix cards file; payment cards stay left out while Store cards is off."
+                        },
                     ) {
                         item {
-                            TransferRow("export", Icons.Rounded.SaveAlt, SettingsRowEmoji.EXPORT, "Export cards", "A password-protected file of your saved cards and loyalty cards") {
+                            TransferRow(
+                                "export",
+                                Icons.Rounded.SaveAlt,
+                                SettingsRowEmoji.EXPORT,
+                                if (cardsOn) "Export cards" else "Export loyalty & gift cards",
+                                if (cardsOn) "A password-protected file of your saved cards and loyalty cards" else "A password-protected file of your loyalty and gift cards",
+                            ) {
                                 run("export") { transfer.export() }
                             }
                         }
@@ -216,7 +232,7 @@ fun WalletSettingsPage() {
                                 "import",
                                 Icons.Outlined.FileOpen,
                                 SettingsRowEmoji.IMPORT,
-                                "Import cards",
+                                if (cardsOn) "Import cards" else "Import loyalty & gift cards",
                                 if (sample) "Not while sample data is showing. Turn it off in Data & Backup first." else "From a NormPix cards file",
                                 enabled = !sample,
                             ) {
@@ -224,6 +240,8 @@ fun WalletSettingsPage() {
                             }
                         }
                     }
+                }
+                if (cardsOn) {
                     ListSection(title = "Card actions", modifier = Modifier.selectableGroup()) {
                         for (style in WalletCardActionStyle.entries) {
                             item {

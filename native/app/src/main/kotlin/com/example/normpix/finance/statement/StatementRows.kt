@@ -79,7 +79,11 @@ object StatementReader {
         if (StatementAmounts.isBlank(cell)) return null
         val amount = StatementAmounts.parse(cell) ?: return null
         if (amount.minor == 0L) return null
-        val marked = amount.side ?: sheet.cell(record, mapping.direction).takeIf { mapping.direction != null }?.let(StatementAmounts::sideOf)
+        val marker = sheet.cell(record, mapping.direction)
+        val direction = StatementAmounts.sideOf(marker)
+        if (marker.isNotBlank() && direction == null) return null
+        if (amount.side != null && direction != null && amount.side != direction) return null
+        val marked = amount.side ?: direction
         val side = marked ?: if (amount.negative != positiveIsDebit) StatementSide.Debit else StatementSide.Credit
         return side to amount.minor
     }

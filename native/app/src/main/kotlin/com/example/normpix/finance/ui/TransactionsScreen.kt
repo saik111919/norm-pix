@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -57,7 +58,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -67,6 +67,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -77,16 +78,23 @@ import androidx.compose.ui.unit.dp
 import com.example.normpix.banks.ui.BankBadge
 import com.example.normpix.finance.data.TransactionCursor
 import com.example.normpix.finance.data.TransactionQuery
+import com.example.normpix.finance.domain.Account
+import com.example.normpix.finance.domain.AccountKind
 import com.example.normpix.finance.domain.DateRange
 import com.example.normpix.finance.domain.FinanceTransaction
 import com.example.normpix.finance.domain.MonthKey
 import com.example.normpix.finance.domain.PeriodSummary
 import com.example.normpix.finance.domain.TransactionType
+import com.example.normpix.finance.domain.creditRoom
+import com.example.normpix.finance.domain.loanOutlook
+import com.example.normpix.finance.domain.nextEmiIndex
 import com.example.normpix.finance.domain.pathName
 import com.example.normpix.finance.domain.startOfDay
 import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.navigation.LocalNavigator
+import com.example.normpix.settings.AppPrefsState
 import com.example.normpix.settings.TransactionSwipeActions
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.ui.components.AppEmptyState
 import com.example.normpix.ui.components.AppErrorState
 import com.example.normpix.ui.components.AppLoadingIndicator
@@ -94,8 +102,10 @@ import com.example.normpix.ui.components.AppLoadingState
 import com.example.normpix.ui.components.AppPage
 import com.example.normpix.ui.components.AppSubPage
 import com.example.normpix.ui.components.LeadingIcon
+import com.example.normpix.ui.components.ListSection
 import com.example.normpix.ui.components.LocalOverlays
 import com.example.normpix.ui.components.SearchFilterBar
+import com.example.normpix.ui.components.SectionHeader
 import com.example.normpix.ui.components.rememberBottomControls
 import com.example.normpix.ui.components.segmentShape
 import com.example.normpix.ui.theme.AppLayout
@@ -112,6 +122,13 @@ fun AccountHistoryPage(accountId: Long) {
     val actions = rememberFinanceActions()
     val navigator = LocalNavigator.current
     val account = finance.account(accountId)
+    val subLoans = remember(finance, accountId) { finance.subLoansOf(accountId) }
+    val activeSubLoans = remember(subLoans, finance.balances) {
+        subLoans.filter { sub ->
+            val id = sub.id
+            id != null && !sub.archived && finance.balanceOf(id) < 0L
+        }
+    }
     TransactionHistory(
         title = account?.name ?: "Account",
         onBack = navigator::back,
@@ -130,11 +147,98 @@ fun AccountHistoryPage(accountId: Long) {
         } else {
             {
                 AccountBalanceHeader(accountId)
+                if (activeSubLoans.isNotEmpty()) {
+                    ActiveEmisSection(
+                        subLoans = activeSubLoans,
+                        canAddEmi = !account.archived && !account.isLoan,
+                        onAddEmi = { actions.createPurchaseEmi(fundingAccountId = accountId) },
+                        onOpenSubLoan = { subId -> navigator.openAccountHistory(subId) },
+                    )
+                }
                 // A loan: what is still to pay and when, its EMI, Record EMI and the schedule, above its history.
                 if (account.isLoan) LoanPanel(account)
             }
         },
     )
+}
+
+@Composable
+private fun ActiveEmisSection(
+    subLoans: List<Account>,
+    canAddEmi: Boolean,
+    onAddEmi: () -> Unit,
+    onOpenSubLoan: (Long) -> Unit,
+) {
+    val finance = rememberFinanceState()
+    val today = (finance.asOf ?: settledCutoff(LocalDateTime.now())).toLocalDate().minusDays(1)
+    val roomy = LocalDensity.current.fontScale > HERO_STATS_STACK_SCALE
+    SectionHeader(
+        title = "Active EMIs",
+        actionLabel = if (canAddEmi) "Add EMI" else null,
+        onAction = if (canAddEmi) onAddEmi else null,
+        padding = PaddingValues(start = AppSpacing.xs, top = AppSpacing.sm, end = 0.dp, bottom = AppSpacing.xs),
+    )
+    ListSection {
+        for (subLoan in subLoans) {
+            val subId = subLoan.id ?: continue
+            item {
+                val terms = subLoan.loan
+                val owed = outstandingOf(finance.balanceOf(subId))
+                val outlook = terms?.let { loanOutlook(it, owed, nextEmiIndex(it, null, today)) }
+                val meta = listOfNotNull(
+                    outlook?.let {
+                        if (it.paidOff) "Paid off" else "${it.monthsLeft} ${if (it.monthsLeft == 1) "month" else "months"} left"
+                    },
+                    outlook?.next?.let { "Next ${finance.money.format(it.payment)} on ${shortDate(it.date.atStartOfDay())}" }
+                        ?: terms?.let { "EMI ${finance.money.format(it.emi)}/mo" },
+                ).joinToString(" · ")
+                val supporting = if (roomy) {
+                    listOfNotNull("${finance.money.format(owed)} left", meta.ifEmpty { null }).joinToString("\n")
+                } else {
+                    meta.ifEmpty { null }
+                }
+                ListRow(
+                    headline = subLoan.name,
+                    supporting = supporting,
+                    supportingMaxLines = if (roomy) 4 else 2,
+                    leading = { LeadingIcon(AccountKind.Loan.icon) },
+                    trailing = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (!roomy) {
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(
+                                        finance.money.format(owed),
+                                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = TABULAR_FIGURES),
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        "left",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.width(AppSpacing.xs))
+                            }
+                            Icon(
+                                Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                    onClick = { onOpenSubLoan(subId) },
+                    modifier = Modifier.semantics(mergeDescendants = true) {
+                        contentDescription = listOfNotNull(
+                            subLoan.name,
+                            "${finance.money.format(owed)} remaining",
+                            meta.ifEmpty { null },
+                        ).joinToString(", ")
+                    },
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(AppSpacing.md))
 }
 
 /** Transactions in one category for one month, pushed from Insights. */
@@ -155,19 +259,61 @@ fun CategoryHistoryPage(categoryId: Long, month: MonthKey, range: DateRange? = n
 private fun AccountBalanceHeader(accountId: Long) {
     val finance = rememberFinanceState()
     val account = finance.account(accountId) ?: return
+    val subLoans = remember(finance, accountId) { finance.subLoansOf(accountId) }
+    val hasActiveEmis = account.kind == AccountKind.Card && subLoans.any { it.id != null && finance.balanceOf(it.id) < 0L }
     Row(Modifier.padding(bottom = AppSpacing.md), verticalAlignment = Alignment.CenterVertically) {
         BankBadge(finance.catalog.byKey(account.bankKey), account.kind.icon)
         Spacer(Modifier.width(AppSpacing.lg))
-        SummaryStat(
-            label = if (account.archived) "Balance · archived" else "${account.kind.label} balance",
-            value = finance.money.format(finance.balanceOf(accountId)),
-            valueStyle = MaterialTheme.typography.headlineSmall,
-            modifier = Modifier.weight(1f),
-        )
+        Column(Modifier.weight(1f)) {
+            SummaryStat(
+                label = if (account.archived) "Balance · archived" else "${account.kind.label} balance",
+                value = finance.money.format(finance.balanceOf(accountId)),
+                valueStyle = MaterialTheme.typography.headlineSmall,
+            )
+            if (hasActiveEmis) {
+                val effectiveBal = finance.effectiveCardBalance(accountId)
+                val room = creditRoom(account.creditLimit, effectiveBal)
+                Spacer(Modifier.height(AppSpacing.xs))
+                Text(
+                    text = if (room != null) {
+                        "Limit used ${finance.money.format(room.owed)} of ${finance.money.format(room.limit, trimZeroFraction = true)} (incl. EMIs)"
+                    } else {
+                        "Total owed ${finance.money.format((-effectiveBal).coerceAtLeast(0L))} (incl. EMIs)"
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = TABULAR_FIGURES),
+                    color = if (room?.overLimit == true) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
 private const val PAGE_SIZE = 40
+
+private data class HistorySwipePrefs(
+    val enabled: Boolean,
+    val actions: TransactionSwipeActions,
+    val deleteAsks: Boolean,
+)
+
+private class DayGroup(
+    val day: LocalDateTime,
+    val rows: List<FinanceTransaction>,
+    val expenseTotal: Long,
+)
+
+private fun groupByDay(items: List<FinanceTransaction>): List<DayGroup> {
+    if (items.isEmpty()) return emptyList()
+    val grouped = LinkedHashMap<LocalDateTime, MutableList<FinanceTransaction>>()
+    for (t in items) {
+        grouped.getOrPut(startOfDay(t.occurredAt)) { mutableListOf() }.add(t)
+    }
+    return grouped.map { (day, rows) ->
+        var spent = 0L
+        for (row in rows) if (row.type == TransactionType.Expense) spent += row.amount
+        DayGroup(day = day, rows = rows, expenseTotal = spent)
+    }
+}
 
 /**
  * What a [TransactionHistory] is showing right now, for a header that wants to say what it adds up to: the totals of [query]
@@ -213,8 +359,14 @@ fun TransactionHistory(
     val overlays = LocalOverlays.current
     val financeActions = rememberFinanceActions()
     val scope = rememberCoroutineScope()
-    val prefs by LocalAppContainer.current.preferences.state.collectAsState()
-    val swipe = if (prefs.swipeActionsEnabled) prefs.transactionSwipeActions else null
+    val swipePrefs by LocalAppContainer.current.preferences.collectPreference { p ->
+        HistorySwipePrefs(
+            enabled = p.swipeActionsEnabled,
+            actions = p.transactionSwipeActions,
+            deleteAsks = p.swipeDeleteAsks,
+        )
+    }
+    val swipe = if (swipePrefs.enabled) swipePrefs.actions else null
 
     var month by remember { mutableStateOf(initialMonth ?: MonthKey.of(LocalDateTime.now())) }
     /** One day shown instead of the month (see [DaySwitcher]), or null. */
@@ -284,24 +436,19 @@ fun TransactionHistory(
 
     LaunchedEffect(query, finance.revision, retry) {
         try {
-            val repo = controller.repository
-            val page = repo.transactions(query, limit = PAGE_SIZE)
-            val totals = repo.summaryFor(query)
-            // Soonest first: the next thing to come is the first one read.
-            val ahead = upcomingQuery?.let { repo.transactions(it, limit = UPCOMING_MAX).items.asReversed() }.orEmpty()
-            val aheadTotals = if (ahead.isEmpty()) PeriodSummary.Empty else repo.summaryFor(upcomingQuery!!)
-            // Whether there is anything to show at all: for one person's history, whether they have any expense.
-            val anyData = page.items.isNotEmpty() || ahead.isNotEmpty() || if (lockedPersonId != null) {
-                repo.transactions(TransactionQuery(personIds = setOf(lockedPersonId)), limit = 1).items.isNotEmpty()
-            } else {
-                repo.firstActiveMonth() != null
-            }
-            items = page.items
-            next = page.next
-            summary = totals
-            upcoming = ahead
-            upcomingSummary = aheadTotals
-            hasAnyData = anyData
+            val snap = controller.repository.loadHistoryPage(
+                query = query,
+                upcomingQuery = upcomingQuery,
+                pageSize = PAGE_SIZE,
+                upcomingMax = UPCOMING_MAX,
+                lockedPersonId = lockedPersonId,
+            )
+            items = snap.page.items
+            next = snap.page.next
+            summary = snap.summary
+            upcoming = snap.upcoming
+            upcomingSummary = snap.upcomingSummary
+            hasAnyData = snap.hasAnyData
             state = AsyncValue.Data(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -377,8 +524,11 @@ fun TransactionHistory(
             onChange = { filters = it },
         )
     }
+    val groupedItems = remember(items) { groupByDay(items) }
+    val groupedUpcoming = remember(upcoming) { groupByDay(upcoming) }
+
     val listContent: LazyListScope.() -> Unit = {
-        item(key = "controls") {
+        item(key = "controls", contentType = "controls") {
             Column(Modifier.padding(AppSpacing.page)) {
                 header?.invoke()
                 summaryHeader?.invoke(HistoryView(summary, query, periodLabel))
@@ -434,7 +584,7 @@ fun TransactionHistory(
 
         // What is dated after today, folded into one row at the head of the list until it is opened.
         fun upcomingGroup() {
-            item(key = "upcoming") {
+            item(key = "upcoming", contentType = "upcoming") {
                 UpcomingHeader(
                     count = upcoming.size,
                     summary = upcomingSummary,
@@ -446,7 +596,7 @@ fun TransactionHistory(
             }
             if (upcomingOpen) {
                 timeline(
-                    upcoming,
+                    groupedUpcoming,
                     today,
                     swipe,
                     perspectiveAccountId = lockedAccountId,
@@ -454,7 +604,7 @@ fun TransactionHistory(
                     onEdit = financeActions::editTransaction,
                     onDelete = financeActions::deleteTransaction,
                     onSwipeDelete = financeActions::deleteTransactionSwiped,
-                    swipeDeleteAsks = prefs.swipeDeleteAsks,
+                    swipeDeleteAsks = swipePrefs.deleteAsks,
                     keyPrefix = "up-",
                     complete = true,
                     money = finance.money,
@@ -517,7 +667,7 @@ fun TransactionHistory(
                 }
             } else {
                 timeline(
-                    items,
+                    groupedItems,
                     today,
                     swipe,
                     perspectiveAccountId = lockedAccountId,
@@ -525,14 +675,14 @@ fun TransactionHistory(
                     onEdit = financeActions::editTransaction,
                     onDelete = financeActions::deleteTransaction,
                     onSwipeDelete = financeActions::deleteTransactionSwiped,
-                    swipeDeleteAsks = prefs.swipeDeleteAsks,
+                    swipeDeleteAsks = swipePrefs.deleteAsks,
                     // A day's total is only said once all of its entries are here: the last day of a page may go on in the next.
                     complete = next == null,
                     money = finance.money,
                     onDay = if (shownDay == null) showDay else null,
                 )
                 if (loadingMore) {
-                    item(key = "more") {
+                    item(key = "more", contentType = "more") {
                         Box(Modifier.fillMaxWidth().padding(AppSpacing.lg), contentAlignment = Alignment.Center) {
                             AppLoadingIndicator(Modifier.size(28.dp))
                         }
@@ -578,7 +728,7 @@ fun TransactionHistory(
  * [keyPrefix] keeps a second timeline in the same list (the upcoming one) apart from this one.
  */
 private fun androidx.compose.foundation.lazy.LazyListScope.timeline(
-    items: List<FinanceTransaction>,
+    groups: List<DayGroup>,
     now: LocalDateTime,
     swipe: TransactionSwipeActions?,
     perspectiveAccountId: Long?,
@@ -592,13 +742,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.timeline(
     keyPrefix: String = "",
     onDay: ((java.time.LocalDate) -> Unit)? = null,
 ) {
-    val groups = items.groupBy { startOfDay(it.occurredAt) }
-    val lastDay = groups.keys.lastOrNull()
-    for ((day, rows) in groups) {
-        val whole = complete || day != lastDay
-        val spent = rows.filter { it.type == TransactionType.Expense }.sumOf { it.amount }
+    val lastIndex = groups.lastIndex
+    groups.forEachIndexed { groupIndex, group ->
+        val day = group.day
+        val rows = group.rows
+        val whole = complete || groupIndex != lastIndex
+        val spent = group.expenseTotal
         // Rows glide to their new places when one is deleted, edited into another day or filtered out, rather than jumping.
-        item(key = "${keyPrefix}day-$day") {
+        item(key = "${keyPrefix}day-$day", contentType = "day") {
             DayHeader(
                 day = day,
                 now = now,
@@ -608,7 +759,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.timeline(
             )
         }
         rows.forEachIndexed { index, t ->
-            item(key = "${keyPrefix}tx-${t.id}") {
+            item(key = "${keyPrefix}tx-${t.id}", contentType = "tx") {
                 Box(Modifier.animateItem().padding(horizontal = AppSpacing.lg).padding(top = if (index == 0) 0.dp else 2.dp)) {
                     SwipeableTransactionRow(
                         transaction = t,

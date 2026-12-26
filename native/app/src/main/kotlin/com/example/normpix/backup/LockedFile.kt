@@ -40,10 +40,10 @@ object LockedFile {
     const val VERSION = 1
 
     /** The shortest password a backup may be locked with: the same as a cards file's. */
-    const val MIN_PASSWORD = 8
+    const val MIN_PASSWORD = com.example.normpix.storage.PasswordKdf.MIN_PASSWORD
 
     /** PBKDF2 rounds for a new file, as a cards file has: slow enough to make guessing expensive, well under a second on a phone. */
-    const val ITERATIONS = 310_000
+    const val ITERATIONS = com.example.normpix.storage.PasswordKdf.ITERATIONS
 
     /** How much of the backup each sealed block holds. */
     const val CHUNK = 64 * 1024
@@ -187,14 +187,8 @@ object LockedFile {
     /** A locked file was changed or cut short after its first block; [message] is [DAMAGED]. */
     class DamagedException : IOException(DAMAGED)
 
-    private fun key(password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec {
-        val spec = PBEKeySpec(password, salt, iterations, KEY_BITS)
-        return try {
-            SecretKeySpec(SecretKeyFactory.getInstance(KDF).generateSecret(spec).encoded, "AES")
-        } finally {
-            spec.clearPassword()
-        }
-    }
+    private fun key(password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec =
+        com.example.normpix.storage.PasswordKdf.deriveAesKey(password, salt, iterations)
 
     /** Block [index]'s nonce: its number, big-endian in the first 11 bytes, then 1 for the last block and 0 for any other. */
     private fun nonce(index: Long, last: Boolean): ByteArray {

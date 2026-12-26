@@ -11,7 +11,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -40,7 +39,9 @@ import androidx.graphics.shapes.pill
 import androidx.graphics.shapes.star
 import androidx.graphics.shapes.TransformResult
 import com.example.normpix.navigation.LocalAppPreferences
+import com.example.normpix.settings.AppPrefsState
 import com.example.normpix.settings.ProgressStyle
+import com.example.normpix.settings.collectPreference
 import com.example.normpix.ui.theme.AppRadius
 import com.example.normpix.ui.theme.rememberReducedMotion
 import kotlin.math.PI
@@ -59,7 +60,7 @@ import kotlin.math.sin
 /** The progress style in force: the user's choice, wavy where there are no preferences (previews, a bare test). */
 @Composable
 fun rememberProgressStyle(): ProgressStyle =
-    LocalAppPreferences.current?.state?.collectAsState()?.value?.progressStyle ?: ProgressStyle.Wavy
+    LocalAppPreferences.current?.collectPreference(AppPrefsState::progressStyle)?.value ?: ProgressStyle.Wavy
 
 private object LinearSpec {
     val Thickness = 4.dp

@@ -1,5 +1,7 @@
 package com.example.normpix.finance.domain
 
+import java.time.LocalDate
+
 /*
  * What the payments that repeat cost (2026-11-14): every repeating expense as a cost per month and per year, so a subscription that
  * is "only 199" reads as what it adds up to. Pure and exact: integer minor units, no floating point.
@@ -61,5 +63,98 @@ fun repeatingCosts(rules: List<RecurringRule>): RepeatingCosts {
         paused = costs.filter { !it.rule.active },
         perMonth = costPerMonth(year),
         perYear = year,
+    )
+}
+
+/** One repeating loan or EMI repayment rule and what it commits each month and over the next 12 months. */
+data class EmiCommitment(
+    val rule: RecurringRule,
+    val loan: Account,
+    /** Next monthly outflow (base EMI plus estimated interest tax/GST when applicable). */
+    val perMonth: Long,
+    /** Total commitment over the next 12 months (capped at remaining instalments, including declining interest tax). */
+    val perYear: Long,
+    /** Estimated instalments remaining until payoff, or null when the EMI does not amortize the balance. */
+    val remainingMonths: Int?,
+    /** Estimated tax (e.g. GST on interest) included in [perMonth]; 0 when the loan carries no interest tax. */
+    val estimatedTax: Long = 0L,
+)
+
+/**
+ * Repeating loan and EMI commitments, kept separate from everyday repeating expenses ([RepeatingCosts]).
+ * [perMonth] is the sum of active monthly EMI payments and [perYear] is the sum of active next-12-month commitments.
+ */
+data class EmiCommitments(
+    val active: List<EmiCommitment>,
+    val paused: List<EmiCommitment>,
+    val perMonth: Long,
+    val perYear: Long,
+) {
+    val isEmpty: Boolean get() = active.isEmpty() && paused.isEmpty()
+}
+
+/**
+ * Repeating loan and EMI commitments from [rules] targeting active loans or child EMI sub-loans in [accounts].
+ * Paid-off loans (outstanding <= 0) and finished rules are excluded. Each active EMI's next-12-month commitment sums up to
+ * `minOf(remainingMonths, 12)` scheduled instalments (including estimated interest tax/GST when `taxBp > 0`).
+ */
+fun emiCommitments(
+    rules: List<RecurringRule>,
+    accounts: List<Account>,
+    balances: Map<Long, Long>,
+    today: LocalDate,
+): EmiCommitments {
+    val byId = accounts.associateBy { it.id }
+    val items = rules.mapNotNull { rule ->
+        if (rule.isFinished || rule.type != TransactionType.Transfer) return@mapNotNull null
+        val loanId = rule.toAccountId ?: return@mapNotNull null
+        val loan = byId[loanId] ?: return@mapNotNull null
+        val terms = loan.loan ?: return@mapNotNull null
+        if (loan.archived) return@mapNotNull null
+        val rawBalance = balances[loanId] ?: loan.openingBalance
+        val outstanding = (-rawBalance).coerceAtLeast(0L)
+        if (outstanding <= 0L) return@mapNotNull null
+
+        val nextDay = rule.nextDate.toLocalDate()
+        val startDay = if (nextDay.isAfter(today)) nextDay else today
+        val schedule = loanSchedule(outstanding, terms.rateBp, rule.amount, taxBp = terms.taxBp) { index ->
+            startDay.plusMonths(index.toLong())
+        }
+        val perMonth: Long
+        val perYear: Long
+        val remainingMonths: Int?
+        val estimatedTax: Long
+        if (schedule != null && schedule.isNotEmpty()) {
+            val next = schedule.first()
+            perMonth = next.payment
+            perYear = schedule.take(12).sumOf { it.payment }
+            remainingMonths = schedule.size
+            estimatedTax = next.tax
+        } else {
+            val split = emiSplit(outstanding, terms.rateBp, rule.amount, terms.taxBp)
+            estimatedTax = if (terms.taxBp > 0) split?.tax ?: 0L else 0L
+            perMonth = rule.amount + estimatedTax
+            perYear = perMonth * 12L
+            remainingMonths = null
+        }
+        EmiCommitment(
+            rule = rule,
+            loan = loan,
+            perMonth = perMonth,
+            perYear = perYear,
+            remainingMonths = remainingMonths,
+            estimatedTax = estimatedTax,
+        )
+    }.sortedWith(
+        compareByDescending<EmiCommitment> { it.perMonth }
+            .thenByDescending { it.perYear }
+            .thenBy { it.rule.id ?: Long.MAX_VALUE },
+    )
+    val active = items.filter { it.rule.active }
+    return EmiCommitments(
+        active = active,
+        paused = items.filter { !it.rule.active },
+        perMonth = active.sumOf { it.perMonth },
+        perYear = active.sumOf { it.perYear },
     )
 }

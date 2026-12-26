@@ -298,6 +298,7 @@ Contents: 1 Screens · 2 Money rules · 3 Reading receipts shared into the app �
   (what it recorded stays, as with any rule) with Undo (`undoable` + `offerUndo`); reminders follow once settled. **A new EMI** saved on the loan
   (`saveAccount` -> `followNewEmi`) changes the rule's amount when it was the old EMI (an amount set by hand on the rule stays) and takes its end off (it ends when
   nothing is owed). `emiRuleOf(loanId)` = the active, unfinished transfer rule onto it (a paused one counts as off). On, the switch says
+- **Bulk-purchase and credit-card EMIs** (2026-12-25; database 19, backup format 9; `finance/domain/Loans.kt`, `finance/domain/Ledger.kt`, `finance/data/LoanQueries.kt`, `finance/ui/PurchaseEmiSheet.kt`, `LoanPage.kt`): modeled as a **hidden child sub-loan** (`Account.isSubLoan`, `loan.parentAccountId != null`) linked to its funding Card/Bank/Wallet account, with optional `loan.taxBp` (default `1800` = 18% GST on card EMI interest) and `loan.categoryId` (the purchase category), plus `transactions.financed_by_account_id` pointing from the Day-0 purchase(s) to the sub-loan. **Credit limit vs. statement bill**: `effectiveCardBalance` sums the card's direct balance plus its active child sub-loan balances so credit limit bars, 30% limit alerts, and over-limit checks include unbilled EMI holds while `cardBill` / `cardStatementFigures` still bill only the direct card balance (excluding conversion credits for post-statement swipes from `paidSince`). **Zero double-counting**: Home, Budgets, People, and default Insights run in **Cash-Basis** (`SpendingMode.CashFlow`: excludes `financed_by_account_id IS NOT NULL` rows and attributes monthly sub-loan principal transfers to `loan.categoryId` alongside interest & GST expenses); Insights offers a `"Cash flow | Purchases"` switch (`SpendingMode.Accrual`) when financed purchases exist. **Flows**: `PurchaseEmiSheet` supports new purchases (Standard vs. No-Cost EMI with `noCostInstantDiscount`, optional down payment, processing fee + GST, and live `"True extra cost"` breakdown) and lossless **Convert to EMI** from `TransactionDetails` (preserving receipt photos, tags, person, and statement matching); `AccountHistoryPage` lists `"Active EMIs"` for any parent account; `LoanPanel` shows GST and `"Close early"` (`ForecloseLoanSheet`); `Forecast`, `BillsCalendar`, `RepeatingCosts` (`"Loans & EMIs"`), `LedgerCheck`, `StatementImport`, and `ExistingEntryMatch` all route/guard sub-loans cleanly. Tests: `PurchaseEmiTest`, `PurchaseEmiFlowTest`.
   "₹X from <account> each month, next on <day>. Each is split into principal and interest." and the line under Record EMI says it is for one paid another way
   or a payment on top; off, "Record each EMI here when it's paid, or turn on Record EMIs automatically." The sample data's home loan has it on from HDFC
   Savings (`DummyData`: `repo.startLoanEmis` after its EMIs so far). Tests: `LoanAutoEmiTest` (repository), `LoansTest` (the pure parts), `LoanUiTest` (page,
@@ -434,6 +435,28 @@ path, never NormPix's own providers - judged by the authority **after the last `
   fixture built from real phone geometry. `SharedTransactionParser` is the **fallback** when no app matched or the reader
   found neither amount nor payee. Google Pay names its shared file `<id> - 30.00 To <payee> on Google Pay.png`
   (`OpenableColumns.DISPLAY_NAME` is the most reliable source of amount, payee and direction).
+- **Cashback and rewards** (2026-12-20). `ReceiptFunding` reads INR funding rows for both the app readers and the text fallback.
+  A single explicit debit takes precedence over the merchant total. Only a clearly labelled gross total or matching figures
+  support a deduction. A bare cashback label needs a matching total and debit. Earned rewards and offers do not reduce spending.
+  `RewardUsage` goes into the draft notice and editable note alongside the payer's message and reference. Points stay counts.
+  A zero or conflicting bank debit leaves the amount for review. The overlay and attached pictures use `PaymentAppReceipts.readAsync`.
+  The recognizer reuses its ordered rows and releases the bitmap when the ML Kit task completes. Tests include `ReceiptFundingTest`.
+- **PhonePe bills** (2026-12-21). `PhonePeReceipt` reads the biller above Bill Details, the payment date in the header
+  and the UPI reference below the debited account. A bill's Total Amount already includes fees. Under Debited from,
+  keep "Cashback/PhonePe Gift Card" as one combined balance. Use the masked account row for the expense. If the balance's
+  figure is unreadable, only infer its value from the final total and a single clear debit with no other funding source.
+  `PhonePeBillTest` covers the layout with substitute identifiers. `ShareTransactionFlowTest` checks the saved expense.
+- **Attaching a shared receipt to an existing entry** (2026-12-23). `ExistingEntryMatch` checks `possibleDuplicates` first
+  and falls back to `FinanceRepository.recurringTransactionsAround` (±3 days for weekly/monthly/yearly rules, same day for
+  daily rules), matching exact net debits, gross totals before rewards, or untouched variable-amount recurring billers with
+  matching payees (skipping differing references and EMI split halves). When a match is found, `ExistingEntryActionCard` sits
+  at the top of `TransactionEditor`: one-tap **Attach receipt** (via `FinanceController.saveTransactionUndoably` with Undo and
+  picture cleanup on settle) when the entry has no receipt and amount/account match; **Update existing** (switches the same
+  sheet into editing the existing row with the receipt attached, merged note/time and updated amount/account, plus **Attach
+  picture only** and **Save as new instead**) when cashback/account differs; **Replace receipt** (review required, never blind
+  overwrite) when the entry already has a picture; and picture-only attachment for split payments (propagates to all parts via
+  `savePartOfSplit`). Preserves `recurringId`, category, tags and person without altering future recurring occurrences. Tests:
+  `ExistingEntryMatchTest`, `ShareAttachExistingFlowTest`.
 - **Accounts first, then cards**: `findAccount` matches the account by the digits shown (an account's `number_ending`, or its
   linked Wallet card's number prefix + suffix; at least 3 shown digits, 2 digits are "Weak"), then by bank; an account whose
   known number contradicts the shown one is out. A **credit card's last 4 digits are not enough on their own**: the first 6
@@ -483,10 +506,25 @@ path, never NormPix's own providers - judged by the authority **after the last `
   (photo picker), both read by `MlKitPassCodeReader` (ML Kit barcode-scanning, bundled, on the phone; the largest code in the picture);
   a typed number's code is guessed (`likelyFormatOf`: valid EAN-13/EAN-8/UPC-A check digits, else Code 128), and a number its code can't
   hold is refused with the reason (`passCodeFault`), drawn live under the Code field. **Moving them**: the cards file carries them as
-  version 2 (`passes` array; a file with no passes stays version 1), so Export cards (its rows show only while Store cards is on), the
-  app backup's `app/cards.json` and automatic backups take them - the last two even with Store cards off - and an import or restore adds
-  the ones not already there (`mergePasses`: same id, or same name and number). Sample data has two.
-  Tests: `PassesTest`, `PassesUiTest`. Not done: a home-screen shortcut or widget to open one card, a gift card's balance updated by spending.
+  version 2 (or version 3 when encrypted identity cards are present; a cards-only file stays version 1), so Export cards, the
+  app backup's `app/cards.json` and automatic backups take them even with Store cards off — and an import or restore adds
+  the ones not already there (`mergePasses`: same id, or same name and number). External pass importers (`wallet/passes/ExternalImporters.kt`)
+  also import **Generic CSV/JSON**, **Catima (CSV/ZIP)**, and **Apple `.pkpass`/`.pkpasses`** offline (ignoring `webServiceURL`, bounded reads,
+  and `isUnsafeName` zip-slip checks) through `PassImportReviewSheet`. `PassSheet` also offers **Pin to home screen** (`PassShortcuts`,
+  Android Pinned Shortcuts opening through `AppLock`), `CopyFieldsSheet` (numbers & Gift Card PINs via `SecureClipboard`), and 1-tap
+  **Remind me before expiry** (`ExpiryReminders`, creating an encrypted `Reminder` 7 days ahead for Gift Cards). Sample data has two.
+- **2-segment Wallet (`Money | Passes & IDs`) & Encrypted Identity Vault** (2026-12-26; `wallet/vault/`, `WalletTab` in `ShellState`,
+  `WithinTabBack` in `AppShell`): Wallet splits cleanly via `AppPrimaryTabs` into **`Money`** (Overview, Bills due, Accounts, Payment Cards + NFC)
+  and **`Passes & IDs`** (always accessible even when Store cards is off; ordered by counter speed: Passes, Identity Cards, Scanned Docs;
+  dynamic search/filter chips appear above 6 items; `AppSearch` indexes titles only, never ID numbers). `StoredIdentity` covers Indian & universal
+  presets (PAN, Aadhaar, Driving License, Passport, Voter ID, Employee/Student/Health ID, Insurance, Other) with masked sensitive fields, pure
+  PAN regex + Aadhaar 12-digit Verhoeff + bounded 64 KiB GZIP-safe Secure Aadhaar QR helper, flippable front/back ID cards (`FlippableCard`),
+  `CopyFieldsSheet`, 1-tap expiry `Reminder`s (6 months ahead for Passport, 30 days for DL/Insurance), and encrypted front/back photos or
+  rasterized-at-import PDF pages (`PdfRenderer` once on the SAF descriptor with API 35+ password prompt) sealed with `SealedFile` v1
+  (`vault_docs.bin`, `noBackupFilesDir/vault_media/<uuid>.enc`). Text identities travel inside `CardsTransfer` v3; encrypted vault media
+  travels inside an optional streaming `app/vault.locked` (`AppBackupManifest.VERSION = 2` only when present, `Deflater.NO_COMPRESSION`, strict
+  caps, additive merge on restore; opt-in `auto_backup_vault` pref default OFF in `AUTO_BACKUP_KEYS` + `BACKUP_EXCLUDED`).
+  Tests: `PassesTest`, `PassesUiTest`, `IdentityVaultTest`, `ExternalImportersTest`, `VaultBackupTest`, `WalletTabsAndVaultUiTest`. Not tried on a physical phone yet.
 - **Keyboard card fill** (2026-11-14, owner: "keyboard gives an option to scan the cards like how Swiggy does"; Settings > Wallet & Cards,
   `cardKeyboardFill`, key `card_keyboard_fill`, **off by default**, never carried by a backup). That "Scan card" chip is the phone's
   autofill service (Autofill with Google, shown by the keyboard), so turning it on routes the card form through a service outside the
@@ -572,7 +610,9 @@ path, never NormPix's own providers - judged by the authority **after the last `
   alarms (`AlarmReminderScheduler`). Linked to a card, account, transaction or recurring payment (`ReminderLinkKind`); overdue is easy
   to find (badges, a notice, counts), never alarming. Stored in `RemindersDatabase`; part of an app backup.
 - **Delivery is a hybrid** (`ReminderDelivery`): (1) **the notification, always** (`ReminderNotifications.post`: buttons *Paid/Received/Done* (`Reminder.shortDoneLabel`; the long `doneLabel` "Mark as paid" is for the card and in-app rows - it was cut to "Mark as p..." in a heads-up),
-  *Snooze* (1 h), *Open*; private on a lock screen that hides content; a **full-screen alert** (`ReminderAlertActivity`, over the lock
+  *Snooze* (1 h), *Open*; private on a lock screen that hides content; **JOAT Dynamic Pill contract (2026-12-26)**: keep
+  `CHANNEL_ID = "normpix_reminders_alarm"`, `CATEGORY_REMINDER`, `VISIBILITY_PRIVATE`, and the public version (`"Reminder"` /
+  `"Something is due"`) stable — tell the owner before changing them (guarded in `ReminderDeliveryTest`); a **full-screen alert** (`ReminderAlertActivity`, over the lock
   screen, only the title and due time) **only when the phone is locked or its screen is off** (a full-screen intent on a notification
   that arrives on a lit phone made the heads-up stick on screen and cover the floating card - found on the emulator) and the user's
   switch is on and `ReminderAccess.canUseFullScreen` - on Android 14+ that permission is not granted for you, so it is optional and the
@@ -758,8 +798,10 @@ path, never NormPix's own providers - judged by the authority **after the last `
   whose date column is no date (a summary, a footer, a heading printed again at a page break) is skipped and counted. **Guesses** (`guess`; headings compared as
   lower-case letters and digits with bracketed words dropped, so "Chq./Ref.No." is `chqrefno`): Date (a transaction / txn / tran / plain date before a posting date
   before a value date), Description (Narration, Particulars, Details, Remarks, ...; else the widest text column), Debit and Credit (Withdrawal Amt., Deposit Amt.,
-  Dr, Cr, ...; if either exists money is read from them), else one Amount, with a Dr / Cr marker column **only when every value in it is a Dr / Cr word** (a
-  "Type" column of UPI / NEFT is not), Reference (Chq./Ref.No., Ref No, UTR, Transaction ID, ...); balance columns are never read. `StatementMapping.with` keeps a column
+  Dr, Cr, ...). Otherwise one Amount with a Dr / Cr column. A specific marker heading with readable markers takes priority over a generic Type,
+  which requires every nonblank value to be a direction. The reader skips rows with unknown or conflicting markers and malformed grouping.
+  Statements over 100 rows use a background worker to detect dates and read rows. Review waits for the current column choices.
+  Reference headings include Chq./Ref.No., Ref No, UTR and Transaction ID. Balance and reward columns are excluded from the amount guesses. `StatementMapping.with` keeps a column
   on one field and the two ways of giving money apart. **Dates** (`StatementDates`): nine formats read by hand, English month names, an optional time (24 h or
   am / pm), year 1990 to next year, a two-digit year in this century unless that is past next year; the format is the one that reads the most cells, and when
   dd/MM/yyyy and MM/dd/yyyy read the same cells but to different dates **the user is asked** ("Both ways of reading fit every date ..." with two dates read both

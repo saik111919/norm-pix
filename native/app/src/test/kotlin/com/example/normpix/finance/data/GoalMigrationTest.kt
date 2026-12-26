@@ -337,10 +337,17 @@ class GoalMigrationTest {
             // Later versions keep the goals table, so this reads the current version instead of pinning 16.
             assertTrue(FinanceDatabase.VERSION >= 16)
             assertEquals(FinanceDatabase.VERSION, db.version, "opened at the current version")
-            // Every row exactly as it was - the transactions with the column version 17 added (null on each) set aside.
+            // Every row exactly as it was - the columns versions 17 and 19 added (null on each) and onOpen's meta flag set aside.
+            val v19AccountCols = setOf("loan_parent_account_id", "loan_tax_bp", "loan_category_id")
             for (table in tables) {
                 val now = db.rows(table)
-                assertEquals(before.getValue(table), if (table == "transactions") now.map { it - "split_group" } else now, "$table is exactly as it was")
+                val normalized = when (table) {
+                    "accounts" -> now.map { it - v19AccountCols }
+                    "transactions" -> now.map { it - "split_group" - "financed_by_account_id" }
+                    "meta" -> now.filterNot { it["key"] == "brand_icons_migrated" }
+                    else -> now
+                }
+                assertEquals(before.getValue(table), normalized, "$table is exactly as it was")
             }
             // The table is there, and empty, with the columns the format has.
             assertTrue("goals" in schemaNames(db, "table"))
@@ -349,22 +356,34 @@ class GoalMigrationTest {
                 listOf("id", "name", "target", "target_date", "emoji", "account_id", "saved", "sort_order", "created_at", "updated_at"),
                 columnsOf(db, "goals"),
             )
-            // Nothing that was there changed shape: every table and index of version 15 has the same SQL - but for what version 17 added
-            // to transactions (the split group column, and its index), which is the only other change to the schema since.
+            // Nothing that was there changed shape: every table and index of version 15 has the same SQL - but for what versions 17 and 19 added.
             val after = schemaSql(db)
+            fun String.squashed() = replace(Regex("\\s+"), "")
             for ((name, sql) in schemaBefore) {
-                if (name == "transactions") {
-                    // SQLite writes the new column into the table's own SQL; compared without whitespace, nothing else is different.
-                    fun String.squashed() = replace(Regex("\\s+"), "")
-                    assertEquals(sql!!.squashed().replace("pictureTEXT)", "pictureTEXT,split_groupTEXT)"), after[name]!!.squashed(), "transactions: as it was, with the split group")
-                } else {
-                    assertEquals(sql, after[name], "$name is as it was")
+                when (name) {
+                    "accounts" -> assertEquals(
+                        sql!!.squashed().replace(
+                            "loan_startINTEGER)",
+                            "loan_startINTEGER,loan_parent_account_idINTEGER,loan_tax_bpINTEGER,loan_category_idINTEGER)",
+                        ),
+                        after[name]!!.squashed(),
+                        "accounts: as it was, with the v19 sub-loan columns",
+                    )
+                    "transactions" -> assertEquals(
+                        sql!!.squashed().replace(
+                            "pictureTEXT)",
+                            "pictureTEXT,split_groupTEXT,financed_by_account_idINTEGERREFERENCESaccounts(id)ONDELETESETNULL)",
+                        ),
+                        after[name]!!.squashed(),
+                        "transactions: as it was, with split_group and financed_by_account_id",
+                    )
+                    else -> assertEquals(sql, after[name], "$name is as it was")
                 }
             }
             assertEquals(
-                schemaBefore.keys + "goals" + "idx_tx_split" + "debts" + "idx_debts_person" + "idx_debts_transaction",
+                schemaBefore.keys + "goals" + "idx_tx_split" + "debts" + "idx_debts_person" + "idx_debts_transaction" + "idx_tx_financed",
                 after.keys,
-                "only the goals table, the split index (v17) and the debts table with its indexes (v18) are new",
+                "only the goals table, split index (v17), debts table/indexes (v18), and financed index (v19) are new",
             )
         } finally {
             upgraded.close()

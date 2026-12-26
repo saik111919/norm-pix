@@ -134,6 +134,22 @@ class ShareTransactionFlowTest {
     }
 
     @Test
+    @Config(sdk = [34], qualifiers = "w360dp-h840dp-xhdpi")
+    fun redeemedCashbackIsInTheNoteAndOnlyTheDebitIsSaved() {
+        share("Paid ₹500 to SWIGGY. Cashback used ₹50. ₹450 debited from HDFC Bank. Ref 428312345678")
+        waitFor("Filled in from shared text")
+        amountField().assert(hasText("450"))
+        compose.onNodeWithText("Cashback used ₹50 · Ref 428312345678").assertExists()
+        assertTrue(shown("Cashback used ₹50. Check the amount charged to your account."))
+        assertTrue(stored().isEmpty())
+        compose.onNodeWithText("Save expense").performClick()
+        waitGone("New expense")
+        val saved = stored().single()
+        assertEquals(45_000L, saved.amount)
+        assertEquals("Cashback used ₹50 · Ref 428312345678", saved.note)
+    }
+
+    @Test
     fun `every field can be changed before saving`() {
         share(hdfc)
         waitFor("Filled in from shared text")
@@ -316,6 +332,30 @@ class ShareTransactionFlowTest {
     private fun sharePicture(pictures: SharedPictureReader, text: String? = null) {
         usePictures(pictures)
         overlay.share(text, receipt)
+    }
+
+    @Test
+    fun phonePeBillSavesOnlyTheCardChargeAndKeepsTheBalanceNote() {
+        usePictures(SharedPictureReader { PictureText.fromLines(broadbandBill, null) })
+        val bank = account("Bill payments", "hdfc", "1234")
+        overlay.share(null, receipt)
+        waitFor("Filled in from a shared picture")
+        amountField().assert(hasText("696.21"))
+        compose.onNodeWithText("BSNL Broadband/Landline").assertExists()
+        compose.onNodeWithText("Bills & utilities › Broadband").assertExists()
+        val note = "Cashback/PhonePe Gift Card used ₹30 · Ref 012345678901"
+        compose.onNodeWithText(note).assertExists()
+        assertTrue(stored().isEmpty())
+        click("Paid from")
+        compose.onNodeWithText("Bill payments").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Save expense").performClick()
+        waitGone("New expense")
+        val saved = stored().single()
+        assertEquals(69_621L, saved.amount)
+        assertEquals(note, saved.note)
+        assertEquals(bank.id, saved.accountId)
+        assertEquals(categoryId("Broadband"), saved.categoryId)
     }
 
     @Test

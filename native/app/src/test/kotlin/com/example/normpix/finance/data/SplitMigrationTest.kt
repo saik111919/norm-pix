@@ -363,39 +363,58 @@ class SplitMigrationTest {
             val db = upgraded.writableDatabase
             assertTrue(FinanceDatabase.VERSION >= 17)
             assertEquals(FinanceDatabase.VERSION, db.version, "opened at the current version")
-            // Every row of every table, exactly as it was - transactions with the one new column (null) and nothing else different.
+            // Every row of every table, exactly as it was - with v17/v19 additive columns (null) and onOpen's meta flag set aside.
+            val v19AccountCols = setOf("loan_parent_account_id", "loan_tax_bp", "loan_category_id")
             for (table in tables) {
-                if (table == "transactions") {
-                    val now = db.rows(table)
-                    assertEquals(before.getValue(table).size, now.size)
-                    assertTrue(now.all { it["split_group"] == null }, "no transaction is in a split")
-                    assertEquals(before.getValue(table), now.map { row -> row - "split_group" }, "transactions: every column as it was")
-                } else {
-                    assertEquals(before.getValue(table), db.rows(table), "$table is exactly as it was")
+                when (table) {
+                    "transactions" -> {
+                        val now = db.rows(table)
+                        assertEquals(before.getValue(table).size, now.size)
+                        assertTrue(now.all { it["split_group"] == null }, "no transaction is in a split")
+                        assertTrue(now.all { it["financed_by_account_id"] == null }, "no transaction is financed")
+                        assertEquals(before.getValue(table), now.map { row -> row - "split_group" - "financed_by_account_id" }, "transactions: every column as it was")
+                    }
+                    "accounts" -> assertEquals(before.getValue(table), db.rows(table).map { it - v19AccountCols }, "accounts is exactly as it was")
+                    "meta" -> assertEquals(before.getValue(table), db.rows(table).filterNot { it["key"] == "brand_icons_migrated" }, "meta is exactly as it was")
+                    else -> assertEquals(before.getValue(table), db.rows(table), "$table is exactly as it was")
                 }
             }
             assertEquals(
                 listOf(
                     "id", "type", "amount", "account_id", "to_account_id", "category_id", "occurred_at", "payee", "note", "recurring_id",
-                    "created_at", "updated_at", "person_id", "picture", "split_group",
+                    "created_at", "updated_at", "person_id", "picture", "split_group", "financed_by_account_id",
                 ),
                 columnsOf(db, "transactions"),
-                "the column is added after the old ones",
+                "the v17 and v19 columns are added after the old ones",
             )
             assertTrue("idx_tx_split" in schemaNames(db, "index"))
-            // Nothing else changed shape: every other table and index has the same SQL, and only the split index is new.
+            // Nothing else changed shape: every other table and index has the same SQL, and only v17/v18/v19 additions are new.
             val after = schemaSql(db)
             for ((name, sql) in schemaBefore) {
-                if (name == "transactions") {
-                    assertEquals(sql!!.squashed().replace("pictureTEXT)", "pictureTEXT,split_groupTEXT)"), after[name]!!.squashed(), "transactions: as it was, with the split group")
-                } else {
-                    assertEquals(sql, after[name], "$name is as it was")
+                when (name) {
+                    "accounts" -> assertEquals(
+                        sql!!.squashed().replace(
+                            "loan_startINTEGER)",
+                            "loan_startINTEGER,loan_parent_account_idINTEGER,loan_tax_bpINTEGER,loan_category_idINTEGER)",
+                        ),
+                        after[name]!!.squashed(),
+                        "accounts: as it was, with the v19 sub-loan columns",
+                    )
+                    "transactions" -> assertEquals(
+                        sql!!.squashed().replace(
+                            "pictureTEXT)",
+                            "pictureTEXT,split_groupTEXT,financed_by_account_idINTEGERREFERENCESaccounts(id)ONDELETESETNULL)",
+                        ),
+                        after[name]!!.squashed(),
+                        "transactions: as it was, with split_group and financed_by_account_id",
+                    )
+                    else -> assertEquals(sql, after[name], "$name is as it was")
                 }
             }
             assertEquals(
-                schemaBefore.keys + "idx_tx_split" + "debts" + "idx_debts_person" + "idx_debts_transaction",
+                schemaBefore.keys + "idx_tx_split" + "debts" + "idx_debts_person" + "idx_debts_transaction" + "idx_tx_financed",
                 after.keys,
-                "only the split index and, from v18, the debts table with its indexes are new",
+                "only the split index (v17), debts table/indexes (v18), and financed index (v19) are new",
             )
         } finally {
             upgraded.close()

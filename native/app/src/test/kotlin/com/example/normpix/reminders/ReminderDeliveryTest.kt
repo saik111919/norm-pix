@@ -80,9 +80,13 @@ class ReminderDeliveryTest {
     fun aLockScreenSetToHidePrivateContentShowsNoWordsOfTheReminder() {
         ReminderNotifications.post(context, reminder())
         val notification = assertNotNull(notifications.getNotification(7))
+        // JOAT Dynamic Pill contract: channel id, category, visibility, and generic public version stay stable.
+        assertEquals("normpix_reminders_alarm", notification.channelId)
+        assertEquals(android.app.Notification.CATEGORY_REMINDER, notification.category)
         assertEquals(android.app.Notification.VISIBILITY_PRIVATE, notification.visibility)
         val hidden = assertNotNull(notification.publicVersion)
         assertEquals("Reminder", hidden.extras.getString(android.app.Notification.EXTRA_TITLE))
+        assertEquals("Something is due", hidden.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString())
         assertFalse(hidden.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString().contains("1234"))
     }
 

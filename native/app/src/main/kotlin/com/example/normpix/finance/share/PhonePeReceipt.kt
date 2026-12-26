@@ -51,11 +51,14 @@ internal object PhonePeReceipt : PaymentAppReceipt {
     private val receivedFrom = Regex("""(?i)^\W*(?:money\s+)?received\s+from\W*$""")
     private val debitedFrom = Regex("""(?i)^\W*(?:debited|paid)\s+from\W*$""")
     private val creditedTo = Regex("""(?i)^\W*credited\s+to\W*$""")
-    private val utr = Regex("""(?i)\butr\b(?:\s*no\.?)?\s*[:.\-]?\s*([A-Za-z0-9]{6,35})?""")
+    private val utr = Regex("""(?i)\b(?:utr|upi\s*ref(?:erence)?)\b(?:\s*no\.?)?\s*[:.\-]?\s*([A-Za-z0-9]{6,35})?""")
     private val loneReference = Regex("""^[A-Za-z0-9]{8,35}$""")
     private val status = Regex(
-        """(?i)^\W*(?:[\p{L}\d]{1,2}\s+)?(?:transaction|payment|transfer)\s+(succ\w*|completed|failed|declined|pending|processing|in\s+progress)\b.*""",
+        """(?i)^\W*(?:[\p{L}\d]{1,2}\s+)?(?:transaction|(?:bill\s+)?payment|transfer)\s+(succ\w*|completed|failed|declined|cancell?ed|unsuccessful|rejected|pending|processing|in\s+progress)\b.*""",
     )
+    private val billTitle = Regex("""(?i).*\bbill\s+payment\b.*""")
+    private val billService = Regex("""(?i).+\s+(?:success(?:ful)?|failed|pending|processing)\W*""")
+    private val billDetails = Regex("""(?i)\b(?:bill\s+(?:details|date|number|amount)|customer\s+name|payment\s+details)\b""")
 
     /**
      * The rows that start the receipt's next part: the other side's part ends at the first of them. Its icon can come out
@@ -83,13 +86,19 @@ internal object PhonePeReceipt : PaymentAppReceipt {
         val rows = receipt.rows
         val heading = receipt.indexOf { it.has(paidTo) || it.has(receivedFrom) }
         val accountHeading = receipt.indexOf { it.has(debitedFrom) || it.has(creditedTo) }
+        val bill = if (heading < 0) receipt.indexOf { it.has(billTitle) } else -1
         val type = when {
             heading >= 0 -> if (rows[heading].has(paidTo)) TransactionType.Expense else TransactionType.Income
             accountHeading >= 0 -> if (rows[accountHeading].has(debitedFrom)) TransactionType.Expense else TransactionType.Income
+            bill >= 0 -> TransactionType.Expense
             else -> null
         }
 
-        val below = if (heading >= 0) receipt.nameBelow(heading, NAME_REACH, rupeePrinted = true) { it.has(partTitle) } else NamedRow(null, null)
+        val below = when {
+            heading >= 0 -> receipt.nameBelow(heading, NAME_REACH, rupeePrinted = true) { it.has(partTitle) }
+            bill >= 0 -> biller(receipt, bill)
+            else -> NamedRow(null, null)
+        }
         // A transfer to an account shows its number and bank under "Transfer to", and the account holder's name after them: that
         // name is the other side, not the bank's ("HDFC Bank"). A person's own name, shown at the top, stays the one used.
         val holder = if (heading >= 0) {
@@ -117,15 +126,19 @@ internal object PhonePeReceipt : PaymentAppReceipt {
         val accountText = accountRead.joinToString("\n") { (_, rest) -> rest.joinToString(" ") }
         val masks = SharedTransactionParser.maskedNumbers(accountText)
 
-        val amount = receipt.settleAmount(listOfNotNull(party.amount) + accountRead.mapNotNull { it.first }, ledger.decimals, rupeePrinted = true)
-        val printed = SharedTransactionParser.dateIn(receipt.text, today)
+        // A biller's headline includes the redeemed balance. Only compare repeated figures on ordinary transfers.
+        val charges = accountRead.mapNotNull { it.first }
+        val figures = if (bill >= 0 && charges.isNotEmpty()) charges else listOfNotNull(party.amount) + charges
+        val amount = receipt.settleAmount(figures, ledger.decimals, rupeePrinted = true)
+        val dated = if (bill >= 0) receipt.text.substringBeforeBillDetails() else receipt.text
+        val printed = SharedTransactionParser.dateIn(dated, today)
         val date = if (printed.date == null && !printed.unreadable) idDate(receipt, today) ?: printed else printed
         return ParsedTransactionDraft(
             amount = amount.amount,
             ambiguousAmounts = amount.ambiguous,
             type = type,
             kind = kindOf(type),
-            status = statusOf(rows),
+            status = paymentStatus(rows),
             counterparty = party.name?.let(::tidyName),
             date = date.date,
             time = date.time,
@@ -139,15 +152,23 @@ internal object PhonePeReceipt : PaymentAppReceipt {
         )
     }
 
-    private fun statusOf(rows: List<ReceiptRow>): SharedStatus {
+    /** The business under "Broadband/Landline Success", above the customer's details and bill date. */
+    private fun biller(receipt: ReceiptLayout, title: Int): NamedRow {
+        val service = receipt.indexOf(title + 1) { it.has(billService) }
+        if (service !in title + 1..title + NAME_REACH) return NamedRow(null, null)
+        val row = receipt.rows.getOrNull(service + 1) ?: return NamedRow(null, null)
+        if (billDetails.containsMatchIn(row.text)) return NamedRow(null, null)
+        val (amount, parts) = amountAtEnd(row, rupeePrinted = true)
+        return NamedRow(parts.lastOrNull()?.let(::partyName), amount)
+    }
+
+    private fun String.substringBeforeBillDetails(): String = billDetails.find(this)?.let { take(it.range.first) } ?: this
+
+    private fun paymentStatus(rows: List<ReceiptRow>): SharedStatus {
         val word = rows.firstNotNullOfOrNull { row ->
             (listOf(row.text) + row.cells.map { it.text.trim() }).firstNotNullOfOrNull { status.matchEntire(it)?.groupValues?.get(1)?.lowercase() }
         } ?: return SharedStatus.Unknown
-        return when {
-            word.startsWith("fail") || word == "declined" -> SharedStatus.Failed
-            word == "pending" || word == "processing" || word.startsWith("in") -> SharedStatus.Pending
-            else -> SharedStatus.Completed
-        }
+        return statusOf(word)
     }
 
     /**

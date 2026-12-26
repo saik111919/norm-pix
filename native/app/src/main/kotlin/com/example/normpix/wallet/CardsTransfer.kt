@@ -1,6 +1,7 @@
 package com.example.normpix.wallet
 
 import com.example.normpix.wallet.passes.StoredPass
+import com.example.normpix.wallet.vault.StoredIdentity
 import java.security.SecureRandom
 import java.time.LocalDateTime
 import java.util.Base64
@@ -30,21 +31,28 @@ import kotlinx.serialization.json.put
  *
  * Version 2 (2026-11-19) also carries the Wallet's loyalty, membership and gift cards: `"passes": [pass, ...]` beside the cards. A
  * file is written as version 2 only when it has any, so a file of cards alone is exactly what it always was and an older NormPix
- * still opens it; one with passes is refused by an older NormPix ("made by a newer NormPix") rather than opened without them. The
- * header bound into the encryption names the file's own version.
+ * still opens it; one with passes is refused by an older NormPix ("made by a newer NormPix") rather than opened without them.
+ *
+ * Version 3 also carries the encrypted identity vault's metadata records: `"identities": [identity, ...]` beside the cards and
+ * passes. A file is written as version 1 when it has only payment cards, version 2 when it has passes without identities, and
+ * version 3 only when it has identities. The header bound into the encryption names the file's own version so downgrade tampering
+ * fails authentication cleanly.
  */
 object CardsTransfer {
     const val FORMAT = "normpix-cards"
-    const val VERSION = 2
+    const val VERSION = 3
 
     /** The version a file of cards alone is written as: the first one, which every NormPix opens. */
     private const val CARDS_ONLY_VERSION = 1
 
+    /** The version a file with loyalty/gift cards (and no identity records) is written as. */
+    private const val PASSES_VERSION = 2
+
     /** The shortest password a card file may be locked with. */
-    const val MIN_PASSWORD = 8
+    const val MIN_PASSWORD = com.example.normpix.storage.PasswordKdf.MIN_PASSWORD
 
     /** PBKDF2 rounds for a new file: slow enough to make guessing expensive, quick enough on a phone (well under a second). */
-    const val ITERATIONS = 310_000
+    const val ITERATIONS = com.example.normpix.storage.PasswordKdf.ITERATIONS
 
     /** What a file may ask for: a file is read with the rounds it says, but never so few they protect nothing or so many that reading hangs. */
     private val ITERATIONS_ALLOWED = 10_000..5_000_000
@@ -56,7 +64,7 @@ object CardsTransfer {
     private const val TAG_BITS = 128
     private const val KEY_BITS = 256
 
-    /** The cards - and the loyalty and gift cards, [passes] - in a card file, locked with [password]. */
+    /** The cards - plus optional loyalty/gift cards ([passes]) and identity records ([identities]) - locked with [password]. */
     fun encode(
         cards: List<StoredCard>,
         password: CharArray,
@@ -64,8 +72,13 @@ object CardsTransfer {
         random: SecureRandom = SecureRandom(),
         iterations: Int = ITERATIONS,
         passes: List<StoredPass> = emptyList(),
+        identities: List<StoredIdentity> = emptyList(),
     ): String {
-        val version = if (passes.isEmpty()) CARDS_ONLY_VERSION else VERSION
+        val version = when {
+            identities.isNotEmpty() -> VERSION
+            passes.isNotEmpty() -> PASSES_VERSION
+            else -> CARDS_ONLY_VERSION
+        }
         val salt = ByteArray(SALT_BYTES).also(random::nextBytes)
         val iv = ByteArray(IV_BYTES).also(random::nextBytes)
         val clear = Json.encodeToString(
@@ -74,13 +87,17 @@ object CardsTransfer {
                 put("exportedAt", exportedAt.toString())
                 put("cards", JsonArray(cards.map { it.toJson() }))
                 if (passes.isNotEmpty()) put("passes", JsonArray(passes.map { it.toJson() }))
+                if (identities.isNotEmpty()) put("identities", JsonArray(identities.map { it.toJson() }))
             },
         ).toByteArray(Charsets.UTF_8)
-        val cipher = Cipher.getInstance(CIPHER)
-        cipher.init(Cipher.ENCRYPT_MODE, key(password, salt, iterations), GCMParameterSpec(TAG_BITS, iv))
-        cipher.updateAAD(header(version, iterations).toByteArray(Charsets.UTF_8))
-        val sealed = cipher.doFinal(clear)
-        clear.fill(0)
+        val sealed = try {
+            val cipher = Cipher.getInstance(CIPHER)
+            cipher.init(Cipher.ENCRYPT_MODE, key(password, salt, iterations), GCMParameterSpec(TAG_BITS, iv))
+            cipher.updateAAD(header(version, iterations).toByteArray(Charsets.UTF_8))
+            cipher.doFinal(clear)
+        } finally {
+            clear.fill(0)
+        }
         val b64 = Base64.getEncoder()
         return Json.encodeToString(
             JsonElement.serializer(),
@@ -98,7 +115,12 @@ object CardsTransfer {
 
     /** What reading a card file came to. */
     sealed interface Result {
-        data class Cards(val cards: List<StoredCard>, val exportedAt: LocalDateTime?, val passes: List<StoredPass> = emptyList()) : Result
+        data class Cards(
+            val cards: List<StoredCard>,
+            val exportedAt: LocalDateTime?,
+            val passes: List<StoredPass> = emptyList(),
+            val identities: List<StoredIdentity> = emptyList(),
+        ) : Result
 
         /** The password doesn't open it (or the file was changed since it was written: the two can't be told apart). */
         data object WrongPassword : Result
@@ -108,9 +130,14 @@ object CardsTransfer {
     }
 
     /** True when [text] looks like a card file at all, before any password is asked for. */
-    fun isCardFile(text: String): Boolean = runCatching {
-        (Json.parseToJsonElement(text) as? JsonObject)?.get("format")?.let { (it as? JsonPrimitive)?.content } == FORMAT
-    }.getOrDefault(false)
+    fun isCardFile(text: String): Boolean = fileVersion(text) != null
+
+    /** The version declared by [text] when it is a NormPix cards file, or null otherwise (readable without the password). */
+    fun fileVersion(text: String): Int? = runCatching {
+        val root = Json.parseToJsonElement(text) as? JsonObject ?: return null
+        if ((root["format"] as? JsonPrimitive)?.takeIf { it.isString }?.content != FORMAT) return null
+        (root["version"] as? JsonPrimitive)?.intOrNull
+    }.getOrNull()
 
     fun decode(text: String, password: CharArray): Result {
         val root = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
@@ -143,9 +170,11 @@ object CardsTransfer {
             val content = Json.parseToJsonElement(clear.toString(Charsets.UTF_8)) as JsonObject
             val cards = (content["cards"] as JsonArray).map { StoredCard.fromJson(it as JsonObject) }
             val exportedAt = (content["exportedAt"] as? JsonPrimitive)?.content?.let { runCatching { LocalDateTime.parse(it) }.getOrNull() }
-            // Only in a version 2 file, and only when it has any.
+            // Only in a version 2+ file, and only when it has any.
             val passes = (content["passes"] as? JsonArray)?.map { StoredPass.fromJson(it as JsonObject) }.orEmpty()
-            Result.Cards(cards, exportedAt, passes)
+            // Only in a version 3+ file, and only when it has any.
+            val identities = (content["identities"] as? JsonArray)?.map { StoredIdentity.fromJson(it as JsonObject) }.orEmpty()
+            Result.Cards(cards, exportedAt, passes, identities)
         } catch (_: Exception) {
             Result.Invalid("This cards file is damaged.")
         } finally {
@@ -159,14 +188,8 @@ object CardsTransfer {
      */
     private fun header(version: Int, iterations: Int) = "$FORMAT/$version/$KDF/$iterations"
 
-    private fun key(password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec {
-        val spec = PBEKeySpec(password, salt, iterations, KEY_BITS)
-        return try {
-            SecretKeySpec(SecretKeyFactory.getInstance(KDF).generateSecret(spec).encoded, "AES")
-        } finally {
-            spec.clearPassword()
-        }
-    }
+    private fun key(password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec =
+        com.example.normpix.storage.PasswordKdf.deriveAesKey(password, salt, iterations)
 
     /**
      * What adding [incoming] to [existing] does: the cards that are new, and how many were already there. [refused]: nothing

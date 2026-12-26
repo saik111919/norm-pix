@@ -1,5 +1,15 @@
 package com.example.normpix.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material.icons.outlined.Badge
+import androidx.compose.material.icons.outlined.ConfirmationNumber
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
 import com.example.normpix.finance.ui.FinanceState
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -87,12 +97,20 @@ import com.example.normpix.finance.ui.rememberFinanceActions
 import com.example.normpix.finance.ui.rememberFinanceState
 import com.example.normpix.navigation.LocalAppContainer
 import com.example.normpix.navigation.LocalNavigator
+import com.example.normpix.navigation.LocalShellState
 import com.example.normpix.navigation.LocalTabVisible
+import com.example.normpix.navigation.TabBackPreview
+import com.example.normpix.navigation.TabHost
+import com.example.normpix.navigation.WalletTab
+import com.example.normpix.navigation.WithinTabBack
 import com.example.normpix.ui.components.AnimatedEntrance
 import com.example.normpix.ui.components.AppEmptyState
 import com.example.normpix.ui.components.AppErrorState
 import com.example.normpix.ui.components.AppLoadingState
 import com.example.normpix.ui.components.AppPage
+import com.example.normpix.ui.components.AppPrimaryTabs
+import com.example.normpix.ui.components.AppTab
+import com.example.normpix.ui.components.SearchField
 import com.example.normpix.banks.Bank
 import com.example.normpix.banks.ui.BankBadge
 import com.example.normpix.ui.components.BankGlyph
@@ -124,13 +142,17 @@ import com.example.normpix.wallet.AccountCardView
 import com.example.normpix.wallet.AccountStack
 import com.example.normpix.wallet.CardKind
 import com.example.normpix.wallet.CardCarousel
-import com.example.normpix.wallet.CardFolderStack
 import com.example.normpix.wallet.CardStack
 import com.example.normpix.wallet.CardsState
 import com.example.normpix.wallet.passes.PassesGrid
 import com.example.normpix.wallet.passes.PassesHeader
 import com.example.normpix.wallet.passes.PassesState
 import com.example.normpix.wallet.passes.rememberPassFlows
+import com.example.normpix.wallet.vault.DocumentsSection
+import com.example.normpix.wallet.vault.IdentitiesSection
+import com.example.normpix.wallet.vault.IdentitiesState
+import com.example.normpix.wallet.vault.IdentityKind
+import com.example.normpix.wallet.vault.rememberIdentityFlows
 import com.example.normpix.wallet.WalletCardView
 import com.example.normpix.wallet.expiry.CardExpiryNotice
 import com.example.normpix.wallet.motion.CardTiltState
@@ -141,24 +163,30 @@ import com.example.normpix.wallet.rememberCardReveal
 import kotlinx.coroutines.launch
 
 /**
- * The Wallet tab: money accounts (with balances computed from the ledger) and
- * saved cards.
+ * The Wallet tab, split into two primary views behind [AppPrimaryTabs]:
+ * - **Money**: money accounts (balances computed from the ledger), credit-card bills, and saved payment cards.
+ * - **Passes & IDs**: loyalty/gift cards (with offline import), encrypted ID cards, and scanned PDF documents.
  *
- * Cards live in an encrypted, local-only vault and nothing here touches the
- * network. When the wallet lock is on, the whole tab stays behind [LockGate]
- * until the user authenticates. With Settings > Wallet & Cards > Store cards off
- * the tab shows the accounts alone.
+ * Cards, passes, and IDs live in local-only encrypted vaults and nothing here touches the network.
+ * When the wallet lock is on, the whole tab stays behind [LockGate] until the user authenticates.
+ * With Settings > Wallet & Cards > Store cards off, **Money** shows accounts only while **Passes & IDs**
+ * remains accessible.
  *
- * @param active whether the tab is the one on screen; each new visit may
- *   prompt for unlock once.
+ * @param active whether the tab is the one on screen; each new visit may prompt for unlock once.
  */
 @Composable
-fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boolean = true) {
+internal fun WalletScreen(
+    listState: LazyListState = rememberLazyListState(),
+    active: Boolean = true,
+    passesListState: LazyListState = rememberLazyListState(),
+    back: WithinTabBack? = null,
+) {
     val container = LocalAppContainer.current
+    val shell = LocalShellState.current
     val prefs by container.preferences.state.collectAsState()
     val lockVersion by container.lock.version.collectAsState()
     val cardsState by container.cards.state.collectAsState()
-    // With "Store cards" off the Wallet is accounts only: no cards, no way to add one, nothing about their expiry.
+    // With "Store cards" off, Money is accounts only: no payment cards, no way to add one, nothing about their expiry.
     val cardsOn = prefs.walletCardsEnabled
     val snackbars = LocalSnackbars.current
     val haptics = rememberAppHaptics()
@@ -174,10 +202,11 @@ fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boo
     val revealed = reveal.revealed
 
     LaunchedEffect(cardsOn) { if (cardsOn && container.cards.state.value is CardsState.Loading) container.cards.load() }
-    // Loyalty, membership and gift cards (2026-11-19): read from their own vault the first time the Wallet opens.
     val passesState by container.passes.state.collectAsState()
+    val identitiesState by container.identities.state.collectAsState()
     val passFlows = rememberPassFlows()
-    LaunchedEffect(container.passes) { if (container.passes.state.value is PassesState.Loading) container.passes.load() }
+    val identityFlows = rememberIdentityFlows()
+    val passRequestId by container.passRequests.collectAsState()
 
     // Expiry reminders follow the card list. The app keeps them in step on its own (so they work without this tab
     // ever opening); doing it here too covers the sample-data cards, which have their own, silent tracker.
@@ -240,27 +269,72 @@ fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boo
         return
     }
 
+    // Open a pinned home-screen pass shortcut as soon as the wallet is unlocked and passes are ready.
+    LaunchedEffect(locked, passRequestId, passesState) {
+        if (locked || passRequestId == null) return@LaunchedEffect
+        when (val state = passesState) {
+            is PassesState.Loading -> container.passes.load()
+            is PassesState.Ready -> {
+                val target = state.passes.firstOrNull { it.id == passRequestId }
+                container.passRequests.value = null
+                if (target != null) {
+                    shell.walletTab = WalletTab.PassesAndIds.ordinal
+                    passFlows.open(target)
+                }
+            }
+            is PassesState.Failed -> container.passRequests.value = null
+        }
+    }
+
+    val currentTab = shell.currentWalletTab
+    val visited = remember { mutableSetOf<WalletTab>() }
+    visited += currentTab
+    back?.view?.target?.let { target -> WalletTab.entries.getOrNull(target)?.let { visited += it } }
+    val cameFrom = remember { intArrayOf(currentTab.ordinal) }
+    val from = cameFrom[0]
+    SideEffect { cameFrom[0] = currentTab.ordinal }
+    val switchOf: @Composable (WalletTab) -> Unit = { view ->
+        val previewing = back != null && back.view.target != TabBackPreview.NO_TAB
+        WalletTabSwitch(if (previewing) view else currentTab) { shell.walletTab = it.ordinal }
+    }
+
     // Two columns - the accounts, the cards - when the tab has the room for them; otherwise one list, the accounts then the cards.
     val wide = isTwoColumn(minOf(rememberTabRoom(), AppLayout.maxWideContentWidth) - AppSpacing.lg * 2)
     // The card exchange needs the phone's NFC and the app's own switch for it (Availability & Schedules, off until turned on):
     // with either off, or no NFC in the phone, nothing offers it - not the button, not the "Tap to add" row, not a card's Share.
     val nfcOn = rememberNfcExchangeOffered()
 
-    AppPage(
-        title = "Wallet",
-        actions = {
-            AmountsVisibilityButton()
-            if (cardsOn && nfcOn) {
-                IconButton(onClick = { flows.openNfcExchange(ExchangeTab.Inlet) }) {
-                    Icon(Icons.Outlined.Nfc, contentDescription = "NFC Card Exchange (Inlet / Outlet)")
-                }
-            }
-        },
-        maxWidth = AppLayout.maxWideContentWidth,
-        listState = listState,
-        bottomPadding = AppLayout.fabClearance,
-        insetBottom = false,
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        for (tab in WalletTab.entries) {
+            if (tab !in visited) continue
+            TabHost(
+                visible = tab == currentTab,
+                enterOffset = when {
+                    tab.ordinal > from -> WalletViewShift
+                    tab.ordinal < from -> -WalletViewShift
+                    else -> 0.dp
+                },
+                animateArrival = back?.handoff != true,
+                back = back?.view,
+                ordinal = tab.ordinal,
+            ) {
+                when (tab) {
+                    WalletTab.Money -> AppPage(
+                        title = "Wallet",
+                        actions = {
+                            AmountsVisibilityButton()
+                            if (cardsOn && nfcOn) {
+                                IconButton(onClick = { flows.openNfcExchange(ExchangeTab.Inlet) }) {
+                                    Icon(Icons.Outlined.Nfc, contentDescription = "NFC Card Exchange (Inlet / Outlet)")
+                                }
+                            }
+                        },
+                        pinnedHeader = { switchOf(WalletTab.Money) },
+                        maxWidth = AppLayout.maxWideContentWidth,
+                        listState = listState,
+                        bottomPadding = AppLayout.fabClearance,
+                        insetBottom = false,
+                    ) {
         // How many cards each bank has: the other half of the account-to-bank link, seen from the account.
         val cardsPerBank = if (cardsOn) {
             (cardsState as? CardsState.Ready)?.cards.orEmpty().mapNotNull { it.bankKey }.groupingBy { it }.eachCount()
@@ -498,37 +572,6 @@ fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boo
                 }
             }
         }
-        // Loyalty, membership and gift cards, after the cards: shown whatever "Store cards" says (they are not payment cards).
-        val passBlocks = buildList<WalletBlock> {
-            add(
-                WalletBlock("passes-header") {
-                    Box(Modifier.padding(AppSpacing.page).padding(top = AppSpacing.xxl, bottom = AppSpacing.sm)) {
-                        PassesHeader(count = (passesState as? PassesState.Ready)?.passes?.size, onAdd = passFlows::add)
-                    }
-                },
-            )
-            when (val state = passesState) {
-                is PassesState.Loading -> Unit
-                is PassesState.Failed -> add(
-                    WalletBlock("passes-failed") {
-                        AppErrorState(
-                            title = "Couldn't open your loyalty and gift cards",
-                            message = "They are still stored on this device. Try again, or restart the app.",
-                            onRetry = { scope.launch { container.passes.load() } },
-                        )
-                    },
-                )
-                is PassesState.Ready -> if (state.passes.isNotEmpty()) {
-                    add(
-                        WalletBlock("passes") { modifier ->
-                            Box(modifier.padding(AppSpacing.page).padding(bottom = AppSpacing.xxl)) {
-                                PassesGrid(state.passes, onOpen = passFlows::open)
-                            }
-                        },
-                    )
-                }
-            }
-        }
         if (wide) {
             // The total across the top, then the accounts and the cards side by side, scrolling together.
             item(key = "overview") {
@@ -541,7 +584,6 @@ fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boo
                     // Insights' (AdaptiveColumns).
                     Column(Modifier.weight(1f)) {
                         for (b in cardBlocks) key(b.key) { b.content(Modifier) }
-                        for (b in passBlocks) key(b.key) { b.content(Modifier) }
                     }
                 }
             }
@@ -550,7 +592,288 @@ fun WalletScreen(listState: LazyListState = rememberLazyListState(), active: Boo
                 Column(Modifier.padding(AppSpacing.page)) { accountsSection(true) }
             }
             for (b in cardBlocks) item(key = b.key) { b.content(Modifier.animateItem()) }
-            for (b in passBlocks) item(key = b.key) { b.content(Modifier.animateItem()) }
+        }
+                    }
+                    WalletTab.PassesAndIds -> PassesAndIdsTab(
+                        passesState = passesState,
+                        identitiesState = identitiesState,
+                        passFlows = passFlows,
+                        identityFlows = identityFlows,
+                        listState = passesListState,
+                        pinnedHeader = { switchOf(WalletTab.PassesAndIds) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private val WalletViewShift = 24.dp
+
+/** Money | Passes & IDs primary switch pinned under the Wallet app bar. */
+@Composable
+private fun WalletTabSwitch(selected: WalletTab, onSelect: (WalletTab) -> Unit) {
+    val tabs = remember {
+        WalletTab.entries.map { tab ->
+            AppTab(
+                label = tab.label,
+                icon = tab.icon,
+                selectedIcon = tab.selectedIcon,
+            )
+        }
+    }
+    AppPrimaryTabs(
+        tabs = tabs,
+        selectedIndex = selected.ordinal,
+        onSelect = { onSelect(WalletTab.entries[it]) },
+        modifier = Modifier.padding(AppSpacing.page).padding(bottom = AppSpacing.sm),
+    )
+}
+
+private val WalletTab.icon
+    get() = when (this) {
+        WalletTab.Money -> Icons.Outlined.AccountBalanceWallet
+        WalletTab.PassesAndIds -> Icons.Outlined.Badge
+    }
+
+private val WalletTab.selectedIcon
+    get() = when (this) {
+        WalletTab.Money -> Icons.Rounded.AccountBalanceWallet
+        WalletTab.PassesAndIds -> Icons.Rounded.Badge
+    }
+
+private enum class PassesFilter(val label: String) {
+    All("All"),
+    Passes("Passes"),
+    Ids("IDs"),
+    Docs("Docs"),
+}
+
+private const val DYNAMIC_SEARCH_THRESHOLD = 6
+
+/**
+ * The Passes & IDs view of Wallet: loyalty & gift cards (with offline import), encrypted ID cards,
+ * and scanned PDF documents, always accessible even when Store cards is off.
+ */
+@Composable
+private fun PassesAndIdsTab(
+    passesState: PassesState,
+    identitiesState: IdentitiesState,
+    passFlows: com.example.normpix.wallet.passes.PassFlows,
+    identityFlows: com.example.normpix.wallet.vault.IdentityFlows,
+    listState: LazyListState,
+    pinnedHeader: @Composable () -> Unit,
+) {
+    val container = LocalAppContainer.current
+    val snackbars = LocalSnackbars.current
+    val haptics = rememberAppHaptics()
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    LaunchedEffect(container.passes) {
+        if (container.passes.state.value is PassesState.Loading) container.passes.load()
+    }
+    LaunchedEffect(container.identities) {
+        if (container.identities.state.value is IdentitiesState.Loading) {
+            container.identities.load()
+            container.identities.sweepUnusedMedia()
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) passFlows.importFile(context, uri)
+    }
+    val launchImportPicker: () -> Unit = {
+        container.lock.expectExternalActivity()
+        try {
+            importLauncher.launch(arrayOf("*/*"))
+        } catch (_: Exception) {
+            container.lock.cancelExternalActivity()
+            snackbars.show("Couldn't open your files on this phone.", SnackbarKind.Error)
+        }
+    }
+
+    val allPasses = (passesState as? PassesState.Ready)?.passes.orEmpty()
+    val allIdentities = (identitiesState as? IdentitiesState.Ready)?.identities.orEmpty()
+    val idCards = remember(allIdentities) { allIdentities.filter { !it.isDocumentOnly } }
+    val documents = remember(allIdentities) { allIdentities.filter { it.isDocumentOnly } }
+    val totalItems = allPasses.size + allIdentities.size
+    val showSearch = totalItems > DYNAMIC_SEARCH_THRESHOLD
+
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableStateOf(PassesFilter.All) }
+    LaunchedEffect(showSearch) {
+        if (!showSearch) {
+            searchQuery = ""
+            filter = PassesFilter.All
+        }
+    }
+
+    val needle = searchQuery.trim().lowercase()
+    // Privacy-safe filtering: never match against pass numbers, PINs, or ID numbers.
+    val filteredPasses = remember(allPasses, needle) {
+        if (needle.isEmpty()) allPasses else allPasses.filter {
+            it.name.lowercase().contains(needle) || it.kind.label.lowercase().contains(needle)
+        }
+    }
+    val filteredIdCards = remember(idCards, needle) {
+        if (needle.isEmpty()) idCards else idCards.filter {
+            it.title.lowercase().contains(needle) ||
+                it.kind.label.lowercase().contains(needle) ||
+                it.issuer.lowercase().contains(needle)
+        }
+    }
+    val filteredDocs = remember(documents, needle) {
+        if (needle.isEmpty()) documents else documents.filter {
+            it.title.lowercase().contains(needle) ||
+                it.kind.label.lowercase().contains(needle) ||
+                it.issuer.lowercase().contains(needle)
+        }
+    }
+
+    val showPasses = filter == PassesFilter.All || filter == PassesFilter.Passes
+    val showIds = filter == PassesFilter.All || filter == PassesFilter.Ids
+    val showDocs = filter == PassesFilter.All || filter == PassesFilter.Docs
+    val hasSearchMatches = (showPasses && filteredPasses.isNotEmpty()) ||
+        (showIds && filteredIdCards.isNotEmpty()) ||
+        (showDocs && filteredDocs.isNotEmpty())
+
+    AppPage(
+        title = "Wallet",
+        actions = { AmountsVisibilityButton() },
+        pinnedHeader = pinnedHeader,
+        maxWidth = AppLayout.maxWideContentWidth,
+        listState = listState,
+        bottomPadding = AppLayout.fabClearance,
+        insetBottom = false,
+    ) {
+        if (showSearch) {
+            item(key = "passes-search") {
+                Column(Modifier.padding(AppSpacing.page).padding(top = AppSpacing.sm)) {
+                    SearchField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = "Search passes, IDs & docs",
+                    )
+                    Spacer(Modifier.height(AppSpacing.sm))
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                    ) {
+                        for (option in PassesFilter.entries) {
+                            FilterChip(
+                                selected = filter == option,
+                                onClick = {
+                                    haptics.selection()
+                                    filter = option
+                                },
+                                label = { Text(option.label) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (needle.isNotEmpty() && !hasSearchMatches) {
+            item(key = "passes-no-match") {
+                Text(
+                    "No results for \"${searchQuery.trim()}\"",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(AppSpacing.xxl),
+                )
+            }
+        }
+
+        // 1. Loyalty & gift cards (counter-speed priority)
+        if (showPasses && (needle.isEmpty() || filteredPasses.isNotEmpty())) {
+            item(key = "passes-header") {
+                Box(Modifier.padding(AppSpacing.page).padding(top = AppSpacing.lg, bottom = AppSpacing.sm)) {
+                    PassesHeader(
+                        count = (passesState as? PassesState.Ready)?.passes?.size,
+                        onAdd = passFlows::add,
+                        onImport = launchImportPicker,
+                    )
+                }
+            }
+            when (passesState) {
+                is PassesState.Loading -> item(key = "passes-loading") {
+                    AppLoadingState(label = "Loading passes")
+                }
+                is PassesState.Failed -> item(key = "passes-failed") {
+                    AppErrorState(
+                        title = "Couldn't open your loyalty and gift cards",
+                        message = "They are still stored on this device. Try again, or restart the app.",
+                        onRetry = { scope.launch { container.passes.load() } },
+                    )
+                }
+                is PassesState.Ready -> {
+                    if (filteredPasses.isEmpty()) {
+                        item(key = "passes-empty") {
+                            Box(Modifier.padding(AppSpacing.page)) {
+                                ListSection {
+                                    item {
+                                        ListRow(
+                                            headline = "Add your first pass",
+                                            supporting = "Scan a barcode or QR code, or import from CSV, JSON, Catima or .pkpass.",
+                                            leading = { LeadingIcon(Icons.Outlined.ConfirmationNumber) },
+                                            onClick = passFlows::add,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        item(key = "passes-grid") {
+                            Box(Modifier.padding(AppSpacing.page)) {
+                                PassesGrid(filteredPasses, onOpen = passFlows::open)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Identity cards
+        if (showIds && (needle.isEmpty() || filteredIdCards.isNotEmpty())) {
+            when (identitiesState) {
+                is IdentitiesState.Loading -> item(key = "identities-loading") {
+                    AppLoadingState(label = "Loading IDs")
+                }
+                is IdentitiesState.Failed -> item(key = "identities-failed") {
+                    AppErrorState(
+                        title = "Couldn't open your IDs and documents",
+                        message = "They are still stored on this device. Try again, or restart the app.",
+                        onRetry = { scope.launch { container.identities.load() } },
+                    )
+                }
+                is IdentitiesState.Ready -> item(key = "identities-section") {
+                    Box(Modifier.padding(AppSpacing.page).padding(top = AppSpacing.xxl)) {
+                        IdentitiesSection(
+                            identities = filteredIdCards,
+                            onAdd = { identityFlows.add(IdentityKind.Pan) },
+                            onOpen = identityFlows::open,
+                            showEmptyPrompt = needle.isEmpty(),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Scanned documents
+        if (showDocs && identitiesState is IdentitiesState.Ready && (needle.isEmpty() || filteredDocs.isNotEmpty())) {
+            item(key = "documents-section") {
+                Box(Modifier.padding(AppSpacing.page).padding(top = AppSpacing.xxl, bottom = AppSpacing.xxl)) {
+                    DocumentsSection(
+                        documents = filteredDocs,
+                        onAdd = { identityFlows.add(IdentityKind.Document) },
+                        onOpen = identityFlows::open,
+                        showEmptyPrompt = needle.isEmpty(),
+                    )
+                }
+            }
         }
     }
 }
@@ -606,6 +929,7 @@ private fun WalletTotals(amountsHidden: Boolean) {
     val total = finance.money.format(finance.totalBalance)
     val held = finance.money.format(finance.heldBalance)
     val owed = if (finance.owedBalance > 0) finance.money.format(finance.owedBalance) else null
+    val emiNote = if (finance.activeEmiTotal > 0L) "Includes ${finance.money.format(finance.activeEmiTotal)} in active EMIs" else null
     WalletOverview(
         total = total,
         held = held,
@@ -613,10 +937,11 @@ private fun WalletTotals(amountsHidden: Boolean) {
         negative = finance.totalBalance < 0,
         spoken = when {
             amountsHidden -> "Total balance hidden. Amounts are hidden: show them with the eye button at the top."
-            owed != null -> "Total balance $total: $held in accounts, minus $owed owed."
+            owed != null -> "Total balance $total: $held in accounts, minus $owed owed." + (emiNote?.let { " $it." }.orEmpty())
             else -> "Total balance $total: $held in accounts."
         },
-        note = if (finance.activeAccounts.isEmpty()) null else walletNote(finance),
+        note = if (finance.visibleActiveAccounts.isEmpty()) null else walletNote(finance),
+        emiNote = emiNote,
     )
 }
 
@@ -679,8 +1004,8 @@ private fun AccountsSection(
         }
         FinanceStatus.Ready -> Unit
     }
-    val active = finance.activeAccounts
-    val archived = finance.accounts.filter { it.archived }
+    val active = finance.visibleActiveAccounts
+    val archived = finance.visibleAccounts.filter { it.archived }
 
     Column {
         if (overview) WalletTotals(amountsHidden)
@@ -740,9 +1065,11 @@ private fun AccountsSection(
                 }
             }
         } else if (layout == AccountsLayout.Rows) {
-            ListSection { for (a in active) item { AccountTile(a, cardsPerBank) } }
+            val dueByAccount = bills.associateBy { it.account.id }
+            ListSection { for (a in active) item { AccountTile(a, cardsPerBank, dueByAccount[a.id]) } }
         } else {
-            AccountCards(active, layout, cardsPerBank, bankIconStyle, accountsDeck, tilt, cardDesign = cardDesign)
+            val dueByAccount = bills.associateBy { it.account.id }
+            AccountCards(active, layout, cardsPerBank, bankIconStyle, accountsDeck, tilt, cardDesign = cardDesign, dueByAccount = dueByAccount)
         }
         if (archived.isNotEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -762,18 +1089,29 @@ private fun AccountsSection(
             }
             if (showArchived) {
                 if (layout == AccountsLayout.Rows) {
-                    ListSection { for (a in archived) item { AccountTile(a, cardsPerBank) } }
+                    ListSection { for (a in archived) item { AccountTile(a, cardsPerBank, dueBill = null) } }
                 } else {
-                    AccountCards(archived, layout, cardsPerBank, bankIconStyle, archivedDeck, tilt, cardDesign = cardDesign)
+                    AccountCards(archived, layout, cardsPerBank, bankIconStyle, archivedDeck, tilt, cardDesign = cardDesign, dueByAccount = emptyMap())
                 }
             }
         }
     }
 }
 
-/** When a card's bill falls due, or null: it has no due day, or nothing is owed on it (a bill that is paid is not due). */
-private fun billDueOf(account: Account, balance: Long, today: LocalDate): BillDue? =
-    if (account.kind == AccountKind.Card && balance < 0) nextBillDue(account.dueDay, today) else null
+/** Short pill label for a card's bill (consistent with [BillBanners]), or null when no bill is due. */
+private fun cardBillShort(due: DueBill?): String? = due?.bill?.let { bill ->
+    if (bill.kind == com.example.normpix.finance.domain.BillKind.Overdue) "Overdue" else "Due ${bill.inWords}"
+}
+
+/** Spoken / list-row bill line matching [BillBanners] and [BillDue.line], or null when no bill is due. */
+private fun cardBillLine(due: DueBill?): String? = due?.bill?.let { bill ->
+    when {
+        bill.kind == com.example.normpix.finance.domain.BillKind.Overdue ->
+            "Bill overdue · was due ${com.example.normpix.finance.domain.billDateText(bill.dueDate)}"
+        bill.daysAway <= 1 -> "Due ${bill.inWords}"
+        else -> "Due ${com.example.normpix.finance.domain.billDateText(bill.dueDate)}, ${bill.inWords}"
+    }
+}
 
 /** What is said under an account's amount when the amount needs saying in words, or null when it doesn't. */
 private fun accountStanding(balance: Long, kind: AccountKind, loan: Boolean = false): String? = when {
@@ -795,15 +1133,15 @@ private fun AccountCards(
     /** The phone's motion as a lean for the cards you can see whole (the carousel's front card, the list's cards). */
     tilt: CardTiltState?,
     cardDesign: CardDesign = CardDesign.Classic,
+    dueByAccount: Map<Long?, DueBill> = emptyMap(),
 ) {
     val finance = rememberFinanceState()
     val actions = rememberFinanceActions()
     val navigator = LocalNavigator.current
-    val today = LocalDate.now()
     val cards = accounts.map { account ->
         val balance = finance.balanceOf(account.id!!)
-        val room = creditRoom(account.creditLimit, balance)
-        val due = billDueOf(account, balance, today)
+        val room = creditRoom(account.creditLimit, finance.effectiveCardBalance(account.id))
+        val due = dueByAccount[account.id]
         AccountCardData(
             id = account.id,
             name = account.name,
@@ -821,9 +1159,9 @@ private fun AccountCards(
             },
             overLimit = room?.overLimit == true,
             creditUsed = room?.used?.toFloat(),
-            due = due?.let { "Due ${it.inWords}" },
-            dueSoon = due?.soon == true,
-            dueSpoken = due?.let { "bill ${it.line().replaceFirstChar(Char::lowercase)}" },
+            due = cardBillShort(due),
+            dueSoon = due?.bill?.soon == true,
+            dueSpoken = cardBillLine(due)?.let { "bill ${it.replaceFirstChar(Char::lowercase)}" },
             // A share of the money held is said only for money that is held, and never while amounts are hidden (it would give them away).
             share = if (balance >= 0 && finance.heldBalance > 0 && !finance.money.hidden) percentLabel(shareOf(balance, finance.heldBalance)) else null,
             hidden = finance.money.hidden,
@@ -874,7 +1212,7 @@ private fun AccountCards(
 }
 
 @Composable
-private fun AccountTile(account: Account, cardsPerBank: Map<String, Int>) {
+private fun AccountTile(account: Account, cardsPerBank: Map<String, Int>, dueBill: DueBill? = null) {
     val finance = rememberFinanceState()
     val actions = rememberFinanceActions()
     val navigator = LocalNavigator.current
@@ -883,8 +1221,8 @@ private fun AccountTile(account: Account, cardsPerBank: Map<String, Int>) {
     val bank = finance.catalog.byKey(account.bankKey)
     val cards = account.bankKey?.let { cardsPerBank[it] } ?: 0
     val standing = accountStanding(balance, account.kind, account.isLoan)
-    val room = creditRoom(account.creditLimit, balance)
-    val due = billDueOf(account, balance, LocalDate.now())
+    val room = creditRoom(account.creditLimit, finance.effectiveCardBalance(account.id))
+    val dueText = cardBillLine(dueBill)
     val details = listOfNotNull(
         bank?.name,
         account.kind.label,
@@ -892,7 +1230,7 @@ private fun AccountTile(account: Account, cardsPerBank: Map<String, Int>) {
             if (it.overLimit) "Over its ${finance.money.format(it.limit, trimZeroFraction = true)} limit"
             else "${finance.money.format(it.available, trimZeroFraction = true)} left of ${finance.money.format(it.limit, trimZeroFraction = true)}"
         },
-        due?.line(),
+        dueText,
         if (cards > 0) "$cards ${if (cards == 1) "card" else "cards"}" else null,
         if (isDefault) "Default" else null,
         if (account.archived) "Archived" else null,

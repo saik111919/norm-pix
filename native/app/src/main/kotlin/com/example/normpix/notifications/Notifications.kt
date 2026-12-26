@@ -22,13 +22,6 @@ import com.example.normpix.finance.domain.settledCutoff
 import com.example.normpix.finance.ui.AsyncValue
 import com.example.normpix.finance.ui.rememberFinanceQuery
 import com.example.normpix.navigation.LocalAppContainer
-import com.example.normpix.screens.backupBanners
-import com.example.normpix.screens.budgetBanners
-import com.example.normpix.screens.cardExpiryBanners
-import com.example.normpix.screens.cardLimitBanners
-import com.example.normpix.screens.crashBanners
-import com.example.normpix.screens.reminderBanners
-import com.example.normpix.screens.updateBanners
 import com.example.normpix.ui.components.Banner
 import com.example.normpix.ui.components.StatusAction
 import com.example.normpix.ui.theme.StatusTone

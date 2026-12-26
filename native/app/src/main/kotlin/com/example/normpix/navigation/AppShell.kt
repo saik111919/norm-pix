@@ -34,6 +34,8 @@ import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.AddAlert
+import androidx.compose.material.icons.outlined.Badge
+import androidx.compose.material.icons.outlined.ConfirmationNumber
 import androidx.compose.material.icons.outlined.CreditCard
 import androidx.compose.material.icons.outlined.EventRepeat
 import androidx.compose.material.icons.outlined.Home
@@ -142,7 +144,9 @@ import com.example.normpix.ui.theme.rememberRailFoldable
 import com.example.normpix.ui.theme.rememberRailStyle
 import com.example.normpix.ui.theme.rememberReducedMotion
 import com.example.normpix.ui.theme.rememberWindowSize
+import com.example.normpix.wallet.passes.rememberPassFlows
 import com.example.normpix.wallet.rememberCardFlows
+import com.example.normpix.wallet.vault.rememberIdentityFlows
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
@@ -196,6 +200,8 @@ fun AppShell(
     val expenseFlows = rememberFinanceActions()
     val reminderFlows = rememberReminderFlows()
     val cardFlows = rememberCardFlows()
+    val passFlows = rememberPassFlows()
+    val identityFlows = rememberIdentityFlows()
 
     val prefs by container.preferences.state.collectAsStateWithLifecycle()
     val lockVersion by container.lock.version.collectAsStateWithLifecycle()
@@ -228,11 +234,12 @@ fun AppShell(
     // the finger over what it goes back to - the Plans view over Activity, a section over Budgets ([WithinTabBack]). Until then a
     // step only changed the state when the gesture was let go, with nothing to see while it was dragged.
     val withinTab = remember { WithinTabBack() }
+    val walletBack = remember { WithinTabBack() }
     // The Back gesture style: Android's own preview, or a page style's close (see BackLook).
     val backLook = rememberBackLook()
 
     val hasHistory = tabHistory.size > 1
-    val handlesBack = shell.canStepBackInPlans || hasHistory
+    val handlesBack = shell.canStepBackInPlans || shell.canStepBackInWallet || hasHistory
 
     PredictiveBackHandler(enabled = handlesBack && !covered) { progress ->
         if (backFinishing) {
@@ -241,12 +248,14 @@ fun AppShell(
         }
         backSettling[0]?.cancel()
         val step = shell.planStep
-        val toPreviousTab = step == null && hasHistory
-        // The one preview this gesture moves: the view or the section a step inside Plans leaves, else the tab.
-        val preview = when (step) {
-            PlanStep.View -> withinTab.view.also { it.target = PlansAndTransactionsTab.Transactions.ordinal }
-            PlanStep.Section -> withinTab.section.also { it.target = PlanSection.Budgets.ordinal }
-            null -> backPreview.also { it.target = if (toPreviousTab) tabHistory[tabHistory.lastIndex - 1] else TabBackPreview.NO_TAB }
+        val walletStep = step == null && shell.canStepBackInWallet
+        val toPreviousTab = step == null && !walletStep && hasHistory
+        // The one preview this gesture moves: the view or section a step inside Plans or Wallet leaves, else the tab.
+        val preview = when {
+            step == PlanStep.View -> withinTab.view.also { it.target = PlansAndTransactionsTab.Transactions.ordinal }
+            step == PlanStep.Section -> withinTab.section.also { it.target = PlanSection.Budgets.ordinal }
+            walletStep -> walletBack.view.also { it.target = WalletTab.Money.ordinal }
+            else -> backPreview.also { it.target = if (toPreviousTab) tabHistory[tabHistory.lastIndex - 1] else TabBackPreview.NO_TAB }
         }
         fun easeBackToRest() {
             backSettling[0] = scope.launch {
@@ -264,7 +273,7 @@ fun AppShell(
                 preview.progress = backLook.eased(raw)
             }
             // Gesture completed.
-            if (step != null || toPreviousTab) {
+            if (step != null || walletStep || toPreviousTab) {
                 // The close is finished from where the finger let go, and the switch is made when what is left is gone: what it
                 // returns to is already on screen, whole, so it is switched to without arriving - nothing flashes.
                 backFinishing = true
@@ -276,13 +285,19 @@ fun AppShell(
                         animate(from, 1f, animationSpec = tween(BackGesture.finishMs(from, backGestureMs), easing = LinearEasing)) { value, _ ->
                             preview.progress = backLook.eased(value)
                         }
-                        if (step == null) tabHandoff = true else withinTab.handoff = true
+                        when {
+                            step != null -> withinTab.handoff = true
+                            walletStep -> walletBack.handoff = true
+                            else -> tabHandoff = true
+                        }
                         Snapshot.withMutableSnapshot {
-                            if (step == null) {
-                                tabHistory.removeAt(tabHistory.lastIndex)
-                                shell.selected = tabHistory.last()
-                            } else {
-                                shell.stepBackInPlans()
+                            when {
+                                step != null -> shell.stepBackInPlans()
+                                walletStep -> shell.stepBackInWallet()
+                                else -> {
+                                    tabHistory.removeAt(tabHistory.lastIndex)
+                                    shell.selected = tabHistory.last()
+                                }
                             }
                             preview.target = TabBackPreview.NO_TAB
                             preview.progress = 0f
@@ -293,6 +308,7 @@ fun AppShell(
                     } finally {
                         tabHandoff = false
                         withinTab.handoff = false
+                        walletBack.handoff = false
                         backFinishing = false
                     }
                 }
@@ -317,8 +333,8 @@ fun AppShell(
     // A page opened from the menu (Settings is) leaves it open under the page otherwise, and it would still be open on coming back.
     LaunchedEffect(covered) { if (covered) isMoreOpen = false }
 
-    // Dismiss More menu when switching tabs or plans tab
-    LaunchedEffect(shell.selected, shell.plansTab) { isMoreOpen = false }
+    // Dismiss More menu when switching tabs, plans tab, or wallet tab
+    LaunchedEffect(shell.selected, shell.plansTab, shell.walletTab) { isMoreOpen = false }
 
     // Edit mode of the menu (see ActionMenu): it ends with the menu, and Back leaves it before it closes the menu
     var editingActions by remember { mutableStateOf(false) }
@@ -334,7 +350,7 @@ fun AppShell(
     val menuVisible by remember(menuProgress) { derivedStateOf { isMoreOpen || menuProgress.value > 0.001f } }
 
     // What the screen in front can add: the first of these, the main one, is the dock's button or the rail's.
-    val pageActions = remember(current, shell.tab, shell.section, walletLocked, prefs.walletCardsEnabled) {
+    val pageActions = remember(current, shell.tab, shell.section, shell.currentWalletTab, walletLocked, prefs.walletCardsEnabled, passFlows, identityFlows) {
         buildList {
             when (current) {
                 AppDestination.Home -> {
@@ -431,25 +447,44 @@ fun AppShell(
                 }
                 AppDestination.Wallet -> {
                     if (!walletLocked) {
-                        // With Store cards off there are no cards to add, and adding an account is the Wallet's main action.
-                        if (prefs.walletCardsEnabled) {
+                        if (shell.currentWalletTab == WalletTab.PassesAndIds) {
                             add(
                                 FooterAction(
-                                    label = "Add card",
-                                    icon = Icons.Outlined.CreditCard,
+                                    label = "Add pass",
+                                    icon = Icons.Outlined.ConfirmationNumber,
                                     isPrimary = true,
-                                    onClick = { cardFlows.addCard() },
+                                    onClick = { passFlows.add() },
+                                ),
+                            )
+                            add(
+                                FooterAction(
+                                    label = "Add ID",
+                                    icon = Icons.Outlined.Badge,
+                                    isPrimary = false,
+                                    onClick = { identityFlows.add() },
+                                ),
+                            )
+                        } else {
+                            // With Store cards off there are no cards to add, and adding an account is the Wallet's main action.
+                            if (prefs.walletCardsEnabled) {
+                                add(
+                                    FooterAction(
+                                        label = "Add card",
+                                        icon = Icons.Outlined.CreditCard,
+                                        isPrimary = true,
+                                        onClick = { cardFlows.addCard() },
+                                    ),
+                                )
+                            }
+                            add(
+                                FooterAction(
+                                    label = "Add account",
+                                    icon = Icons.Outlined.AccountBalanceWallet,
+                                    isPrimary = !prefs.walletCardsEnabled,
+                                    onClick = { expenseFlows.addAccount() },
                                 ),
                             )
                         }
-                        add(
-                            FooterAction(
-                                label = "Add account",
-                                icon = Icons.Outlined.AccountBalanceWallet,
-                                isPrimary = !prefs.walletCardsEnabled,
-                                onClick = { expenseFlows.addAccount() },
-                            ),
-                        )
                     }
                     add(
                         FooterAction(
@@ -595,24 +630,25 @@ fun AppShell(
 
     val listStates = AppDestination.entries.map { rememberLazyListState() }
     val plansListState = rememberLazyListState()
+    val walletPassesListState = rememberLazyListState()
 
     // The navigation bar steps out of the way while you scroll down and comes
     // back as soon as you scroll up, reach either end of the list, or the list has nowhere to go.
     val barScroll = rememberScrollAwareBarState()
-    val activeList = if (current == AppDestination.PlansAndTransactions && shell.tab == PlansAndTransactionsTab.Plans) {
-        plansListState
-    } else {
-        listStates[current.ordinal]
+    val activeList = when {
+        current == AppDestination.PlansAndTransactions && shell.tab == PlansAndTransactionsTab.Plans -> plansListState
+        current == AppDestination.Wallet && shell.currentWalletTab == WalletTab.PassesAndIds -> walletPassesListState
+        else -> listStates[current.ordinal]
     }
     val listAtEdge by remember(activeList) {
         derivedStateOf { !activeList.canScrollForward || !activeList.canScrollBackward }
     }
-    LaunchedEffect(shell.selected, shell.plansTab) { barScroll.show() }
+    LaunchedEffect(shell.selected, shell.plansTab, shell.walletTab) { barScroll.show() }
     val barGone = barScroll.hidden && !listAtEdge
     LaunchedEffect(barGone) { if (barGone) isMoreOpen = false }
     val goneState = animateFloatAsState(if (barGone) 1f else 0f, AppMotion.spatial(), label = "nav_bar_gone")
-    val goneFraction by goneState
-    // For the tabs: a search card sitting on the dock goes down with it (see LocalDockGone). A function, so its motion recomposes nothing.
+    // Read [goneState.value] only in layout/draw lambdas (never during composition), so hiding or showing the dock
+    // while scrolling never recomposes the shell.
     val dockGone: () -> Float = remember(goneState) { { goneState.value } }
     // A snackbar rides above the dock and comes down with it (phone only: the other layouts have no dock under it).
     DisposableEffect(dockGone, compact) {
@@ -668,7 +704,11 @@ fun AppShell(
             }
             if (visited.contains(3)) {
                 TabHost(visible = current == AppDestination.Wallet, enterOffset = enterOffset, animateArrival = shellSettled && !tabHandoff, back = backPreview, ordinal = 3) {
-                    WalletScreen(listState = listStates[3])
+                    WalletScreen(
+                        listState = listStates[3],
+                        passesListState = walletPassesListState,
+                        back = walletBack,
+                    )
                 }
             }
         }
@@ -787,8 +827,8 @@ fun AppShell(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .onSizeChanged { barHeightPx = it.height }
-                        .offset { IntOffset(0, (goneFraction * barHeightPx).roundToInt()) }
-                        .graphicsLayer { alpha = 1f - goneFraction.coerceIn(0f, 1f) },
+                        .offset { IntOffset(0, (goneState.value * barHeightPx).roundToInt()) }
+                        .graphicsLayer { alpha = 1f - goneState.value.coerceIn(0f, 1f) },
                 )
             }
         }

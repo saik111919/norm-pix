@@ -101,7 +101,11 @@ fun FinanceSettingsPage() {
         scope.launch {
             val state = controller.state.value
             val picked = overlays.sheet<Account> { dismiss ->
-                DefaultAccountSheet(accounts = state.activeAccounts, currentId = state.defaultAccount?.id, onPick = dismiss)
+                DefaultAccountSheet(
+                    accounts = state.visibleActiveAccounts.filter { !it.isLoan },
+                    currentId = state.defaultAccount?.id,
+                    onPick = dismiss,
+                )
             } ?: return@launch
             try {
                 controller.setDefaultAccountId(picked.id)
@@ -134,7 +138,7 @@ fun FinanceSettingsPage() {
                             headline = "Default account",
                             supporting = finance.defaultAccount?.name ?: "None",
                             leading = { SettingsLeadingIcon(Icons.Rounded.StarOutline, SettingsRowEmoji.STAR) },
-                            enabled = finance.activeAccounts.isNotEmpty(),
+                            enabled = finance.visibleActiveAccounts.any { !it.isLoan },
                             onClick = ::pickDefaultAccount,
                         )
                     }
